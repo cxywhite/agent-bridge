@@ -1,0 +1,30 @@
+# Agent Bridge
+
+从 Windows 或 Linux 向已配对的工作节点委托任务、跟踪回执和传输文件。选择目标时使用本机登记的标签。程序保留原客户端的身份、邮箱、运行记录和传输编号。
+
+[命令指南](docs/usage.md) · [架构与兼容性](docs/architecture.md) · [安全边界](SECURITY.md) · [开发说明](CONTRIBUTING.md)
+
+## 快速检查
+
+在项目根目录运行。需要 Python 3.10 或更高版本，运行时只依赖标准库。下列命令不连接远程机器。
+
+```sh
+python -I -B bridge.py --help
+python -I -B tests/run.py
+```
+
+Linux 上可以将 `python` 换为 `python3`。测试保留每次新建的样本，Windows 使用独立命名管道，Linux 使用本机抽象 Unix 域套接字。
+
+## 使用已有配对
+
+部署方为源码入口提供私有的 `.local/registry.json`。将示例目标 `demo` 换成本机已登记的目标。离线检查只核对本机文件和绑定。未配置时会明确报错。
+
+```sh
+python -I -B bridge.py --target demo check
+```
+
+查看 [命令指南](docs/usage.md) 了解能力差异。Windows 兼容模式复用已有客户端。Linux 原生模式调用固定版本的通讯录、邮箱、反向委托或增量传输客户端。两端也提供独立的通用 v2 客户端实现。公共代码不包含配对、部署配置、认证材料、历史消息、收件目录或远端服务安装器。
+
+## 发生中断
+
+保留原生回执。消息先按原操作或消息编号查询，传输先按原传输编号查状态。提交结果未知时不自动重复投递，不在另一条路线上重试。收到 Agent 的成功回复后，仍需核对文件接收回执与内容校验。

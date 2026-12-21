@@ -1,0 +1,11 @@
+{
+  "objective": "Summarize the supplied synthetic example in one sentence.",
+  "inputs": [],
+  "constraints": [
+    "Use only the text in this task. Do not call external tools."
+  ],
+  "stopConditions": [
+    "Stop if additional input is required."
+  ],
+  "response": "structured-outcome/1"
+}
