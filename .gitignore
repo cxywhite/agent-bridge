@@ -51,3 +51,6 @@
 /AGENTS.md
 /tests/.artifacts/
 **/__pycache__/
+!/src/agent_bridge/release.py
+!/tests/test_release.py
+!/docs/release.md

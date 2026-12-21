@@ -1,0 +1,57 @@
+"""Offline release verification with fresh fixtures, without invoking Git."""
+from unittest import TestCase
+
+from agent_bridge.release import build, create, valid_files, verify
+from support import fixture
+
+
+class ReleaseTests(TestCase):
+    commit = "a" * 40
+    files = {"bridge.py": b"# demo\n", "tests/run.py": b"# test\n",
+             "pyproject.toml": b"[project]\n", ".gitignore": b"*\n"}
+
+    def setUp(self):
+        self.folder = fixture() / "bundle"
+        self.report = build(self.folder, self.commit, self.files)
+        self.digest = self.report["manifest_sha256"]
+
+    def test_round_trip(self):
+        self.assertEqual(verify(self.folder, self.commit, self.digest), self.report)
+        self.assertEqual(self.report["verified_files"], len(self.files))
+
+    def test_no_reuse(self):
+        with self.assertRaises(FileExistsError):
+            build(self.folder, self.commit, self.files)
+        self.assertEqual(verify(self.folder, self.commit, self.digest), self.report)
+
+    def test_wrong_commit_or_digest(self):
+        with self.assertRaisesRegex(ValueError, "wrong_release"):
+            verify(self.folder, "b" * 40, self.digest)
+        with self.assertRaisesRegex(ValueError, "manifest_digest"):
+            verify(self.folder, self.commit, "0" * 64)
+
+    def test_private_or_ambiguous_path(self):
+        for name in (".local/registry.json", "../bridge.py", "tests/AUX.py",
+                     "src/agent_bridge/../x.py", "tests/RUN.py"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                valid_files([*self.files, name])
+
+    def test_extra_file(self):
+        create(self.folder / "source" / "tests" / "extra.py", b"extra")
+        with self.assertRaisesRegex(ValueError, "unexpected_file"):
+            verify(self.folder, self.commit, self.digest)
+
+    def test_incomplete_or_changed_source(self):
+        for missing in (True, False):
+            other = fixture() / "copy"
+            source = other / "source"
+            (source / "tests").mkdir(parents=True)
+            create(other / "manifest.json", (self.folder / "manifest.json").read_bytes())
+            for name, raw in self.files.items():
+                if name == "bridge.py":
+                    if missing:
+                        continue
+                    raw = b"# diff\n"
+                create(source / name, raw)
+            with self.assertRaisesRegex(ValueError, "missing_file" if missing else "file_mismatch"):
+                verify(other, self.commit, self.digest)
