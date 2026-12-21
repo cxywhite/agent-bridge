@@ -72,13 +72,17 @@ def create(path, raw):
     require(path.read_bytes() == raw, "readback_failed")
 
 
+def manifest_bytes(commit, files):
+    manifest = {"format": 1, "commit": commit, "component": "client",
+                "files": {n: {"size": len(b), "sha256": sha(b)} for n, b in files.items()}}
+    return json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode() + b"\n"
+
+
 def build(folder, commit, files):
     valid_files(files)
     check_path(folder.parent)
     require(folder.is_absolute() and folder.name not in ("", ".."), "bad_output")
-    manifest = {"format": 1, "commit": commit, "component": "client",
-                "files": {n: {"size": len(b), "sha256": sha(b)} for n, b in files.items()}}
-    raw = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode() + b"\n"
+    raw = manifest_bytes(commit, files)
     folder.mkdir(mode=0o700)
     source = folder / "source"
     source.mkdir()

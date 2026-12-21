@@ -54,3 +54,5 @@
 !/src/agent_bridge/release.py
 !/tests/test_release.py
 !/docs/release.md
+!/src/agent_bridge/rollout.py
+!/tests/test_rollout.py
