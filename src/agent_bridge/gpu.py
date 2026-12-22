@@ -14,6 +14,8 @@ GPU = re.compile(r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 
 
 def arguments(modes):
+    from .scheduler import dispatch
+    dispatch.arguments(modes)
     for name, help_text in (
         ("gpu-plan", "Plan a local queue using snapshot files only"),
         ("gpu-delegate", "Send one reviewed GPU pool request via an existing pairing"),
@@ -292,14 +294,22 @@ def run(args, registry, route, parser):
     need(args.state is None, "gpu_does_not_take_state")
     label(args.target)
     ledger = None
+    pilot_mode = getattr(args, "pilot", False)
     if registry is not None:
-        folder = safe_path(registry.parent / "gpu-intents")
+        folder = safe_path(registry.parent / ("gpu-pilot" if pilot_mode else "gpu-intents"))
         if folder.exists():
             need(folder.is_dir(), "invalid_gpu_intents_directory")
             ledger = folder
     from .scheduler import planning
+    if args.action in ("gpu-execute", "gpu-execution-status"):
+        from .scheduler import dispatch
+        return dispatch.run(args, registry, ledger, route, parser)
     if args.action == "gpu-permit-status":
-        return planning.status(ledger, args.target, args.operation_id)
+        result = planning.status(ledger, args.target, args.operation_id)
+        pending = safe_path(ledger / "executions" / (args.operation_id + ".intent.json"))
+        if pending.exists():
+            result.update(submitted=None, execution_intent=True, query="gpu-execution-status")
+        return result
     if args.action == "gpu-status":
         op = uid(args.operation_id)
         report = status(op, load(args.receipt, 16 * MIB))
@@ -318,6 +328,10 @@ def run(args, registry, route, parser):
     documents = [load(path, 2 * MIB if len(args.snapshot) > 1 else 33 * MIB)
                  for path in args.snapshot]
     targets = [args.target, *args.also_target]
+    if pilot_mode:
+        from .scheduler import pilot
+        need(data.get("schema") == planning.QUEUE and len(targets) == 1 and
+             all(job["task"] == pilot.TASK for job in data["jobs"]), "pilot_queue_required")
     if data.get("schema") == planning.QUEUE:
         need(args.action in ("gpu-plan", "gpu-permit"), "v2_delegation_unavailable")
         report = planning.plan(data, targets, documents, time.time(), ledger)

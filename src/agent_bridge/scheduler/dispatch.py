@@ -1,0 +1,180 @@
+"""Opt-in Windows delivery to a pinned, owner-provisioned Linux pilot."""
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import time
+
+from .. import gpu
+from ..protocol.core import Fault, digest, encoded, need, read_json, safe_path, strict_json_loads, uid
+from ..protocol.message_v2 import exact
+from ..routing import resolve
+from . import execution, planning
+
+
+def arguments(modes):
+    run = modes.add_parser("gpu-execute", help="Deliver one reviewed v2 permit to a provisioned node")
+    run.add_argument("--queue", type=Path, required=True)
+    run.add_argument("--operation-id", required=True)
+    run.add_argument("--approve-sha256", required=True)
+    query = modes.add_parser("gpu-execution-status", help="Reconcile the original execution without starting it")
+    query.add_argument("--operation-id", required=True)
+
+
+# This program is constant. The remote shell never receives a task, path or JSON argument.
+BOOT = r'''
+import hashlib, json, os, re, stat, sys
+from pathlib import Path
+assert __debug__ and sys.flags.isolated and sys.dont_write_bytecode and os.geteuid()==0
+os.umask(0o077)
+raw=sys.stdin.buffer.read(65537)
+assert len(raw)<=65536
+req=json.loads(raw)
+assert set(req)=={'release','manifest','identity','verb','packet'}
+assert re.fullmatch('bridge-execution-[a-z0-9-]{1,48}',req['release'])
+base=Path('/root/test_agent/work')/req['release']
+s=base.lstat()
+assert [s.st_dev,s.st_ino]==req['identity'] and stat.S_ISDIR(s.st_mode)
+for p in (*reversed(base.parents), base):
+ st=p.lstat()
+ assert stat.S_ISDIR(st.st_mode) and st.st_uid==0 and not st.st_mode&0o022
+assert not s.st_mode&0o077 and s.st_dev==os.stat('/').st_dev
+for line in Path('/proc/self/mountinfo').read_text().splitlines():
+ p=Path(line.split()[4])
+ assert p==Path('/') or (p!=base and p not in base.parents and base not in p.parents)
+def read(p):
+ st=p.lstat()
+ assert stat.S_ISREG(st.st_mode) and st.st_nlink==1 and st.st_uid==0 and not st.st_mode&0o077
+ assert st.st_size<=1048576 and p.resolve()==p
+ return p.read_bytes()
+def sha(b):return hashlib.sha256(b).hexdigest()
+raw=read(base/'manifest.json')
+assert sha(raw)==req['manifest']
+manifest=json.loads(raw)
+src=base/'src'
+assert stat.S_ISDIR(src.lstat().st_mode)
+seen={}
+for root,dirs,files in os.walk(src,followlinks=False):
+ for item in [Path(root)]+[Path(root)/n for n in dirs]:
+  st=item.lstat()
+  assert stat.S_ISDIR(st.st_mode) and st.st_uid==0 and not st.st_mode&0o077
+ for f in files:
+  p=Path(root)/f
+  assert p.suffix=='.py'
+  seen[str(p.relative_to(src))]=sha(read(p))
+assert seen==manifest['files']
+os.chdir(base)
+sys.path.insert(0,str(src))
+from agent_bridge.scheduler.pilot import handle
+from agent_bridge.protocol.core import encoded
+sys.stdout.buffer.write(encoded(handle(base,manifest,req['verb'],req['packet']))+b'\n')
+'''
+
+
+def endpoint(ledger, target, registry):
+    need(sys.platform == "win32" and sys.flags.isolated and sys.dont_write_bytecode and __debug__,
+         "owner_windows_entry_required")
+    path = ledger / "endpoints" / (gpu.label(target) + ".json")
+    cfg = gpu.load(path, 4096)
+    exact(cfg, {"target", "node", "alias", "binding", "release", "manifest", "identity"},
+          "invalid_execution_endpoint")
+    need(cfg["target"] == target and re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9.-]{0,62}", cfg["alias"])
+         and re.fullmatch("bridge-execution-[a-z0-9-]{1,48}", cfg["release"])
+         and re.fullmatch("[0-9a-f]{64}", cfg["manifest"]), "invalid_endpoint_binding")
+    gpu.label(cfg["node"])
+    reg = read_json(registry)
+    need(reg["kind"] == "pinned", "pinned_routes_required")
+    routes = safe_path(reg["registry"])
+    need(digest(routes.read_bytes()) == reg["sha256"], "registry_changed")
+    runtime, _ = resolve(target, None, routes)
+    raw = safe_path(runtime / "protocol-v2.json").read_bytes()
+    need(digest(raw) == cfg["binding"], "endpoint_binding_changed")
+    binding = strict_json_loads(raw)
+    need(binding["target_label"] == target, "endpoint_target_changed")
+    return cfg, binding["container_id_sha256"]
+
+
+def exchange(config, container_sha, verb, packet):
+    args = ["C:/Windows/System32/OpenSSH/ssh.exe", "-T", "-o", "BatchMode=yes",
+            "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no", "-o", "ForwardAgent=no",
+            "-o", "ClearAllForwardings=yes", "-o", "ConnectTimeout=8", config["alias"]]
+
+    def call(command, payload):
+        p = subprocess.run(args + [command], input=payload, capture_output=True, timeout=35)
+        need(p.returncode == 0 and len(p.stdout) <= 8192, "execution_transport_reconcile")
+        return p.stdout
+
+    info = call('docker container inspect --format "{{.Id}} {{.State.Running}}" wt_work', b"")
+    match = re.fullmatch(rb"([0-9a-f]{64}) true\r?\n", info)
+    need(match and digest(match[1]) == container_sha, "wrong_execution_container")
+    command = shlex.join(["docker", "exec", "-i", match[1].decode(), "/usr/bin/python3", "-I", "-B", "-c", BOOT])
+    request = {k: config[k] for k in ("release", "manifest", "identity")}
+    return strict_json_loads(call(command, encoded(dict(request, verb=verb, packet=packet))))
+
+
+def reconcile(ledger, permit, cfg, verb, send, *, packet=None):
+    """Only submit can create an intent. Any transport ambiguity leaves it intact."""
+    d = permit["decision"]
+    op = uid(d["operation_id"])
+    root = safe_path(ledger / "executions")
+    need(root.is_dir(), "missing_execution_ledger")
+    path = safe_path(root / (op + ".intent.json"))
+    final = safe_path(root / (op + ".receipt.json"))
+    pin = execution.checksum(cfg)
+    if verb == "submit":
+        need(not path.exists() and not final.exists(), "execution_exists_query_original_id")
+        need(execution.checked_request(packet, cfg["target"], cfg["node"]) == d and
+             packet["approve_sha256"] == permit["approve_sha256"], "unreviewed_dispatch")
+        need(permit["state"] == "recorded" and time.time() < d["valid_until"], "expired_execution")
+        planning.persist(path, dict(endpoint=pin, packet=packet))
+    else:
+        need(verb == "query" and path.is_file(), "missing_execution_intent")
+        intent = gpu.load(path, 65536)
+        packet = intent["packet"]
+        need(intent["endpoint"] == pin and execution.checked_request(packet, cfg["target"], cfg["node"]) == d
+             and packet["approve_sha256"] == permit["approve_sha256"], "execution_intent_mismatch")
+    try:
+        row = execution.verify(send(verb, packet), d)
+    except (OSError, EOFError, ValueError, TypeError, KeyError, Fault, subprocess.SubprocessError, RecursionError):
+        raise Fault("execution_unknown_query_original_id") from None
+    if row["state"] == "completed":
+        from . import pilot
+        if packet["job"]["task"] == pilot.TASK:
+            job = packet["job"]
+            need(job["params"]["case"] == 0 and row["assignment"]["uuid"] == pilot.CARD
+                 and row["result_sha256"] == pilot.proof(job["params"]["seed"], job["repeat"]),
+                 "pilot_result_mismatch")
+    if row["state"] in execution.TERMINAL:
+        try:
+            planning.persist(final, row)
+        except FileExistsError:
+            need(encoded(gpu.load(final, 4096)) == encoded(row), "conflicting_execution_receipt")
+    else:
+        need(not final.exists(), "missing_remote_evidence")
+    return row
+
+
+def run(args, registry, ledger, route, parser):
+    target = args.target
+    op = uid(args.operation_id)
+    check = ["--target", target, "check"]
+    binding = route(parser().parse_args(check), registry, check)
+    need(binding["target"] == target and binding["network"] is False, "gpu_pair_mismatch")
+    permit = planning.status(ledger, target, op)
+    cfg, container = endpoint(ledger, target, registry)
+
+    def send(verb, packet):
+        return exchange(cfg, container, verb, packet)
+
+    if args.action == "gpu-execution-status":
+        return reconcile(ledger, permit, cfg, "query", send)
+    need(args.action == "gpu-execute" and args.approve_sha256 == permit["approve_sha256"],
+         "gpu_review_changed")
+    queue = gpu.load(args.queue, gpu.MIB)
+    planning.validate(queue, list(queue["pools"]))
+    jobs = [job for job in queue["jobs"] if job["operation_id"] == op]
+    need(len(jobs) == 1, "execution_job_missing")
+    packet = dict(schema=execution.REQUEST, decision=permit["decision"], job=jobs[0],
+                  approve_sha256=args.approve_sha256)
+    return reconcile(ledger, permit, cfg, "submit", send, packet=packet)

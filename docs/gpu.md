@@ -10,6 +10,8 @@ Bridge 根据已有快照给单卡任务选节点。节点 Agent 通过当地已
 
 需要匹配代码、模型、数据集和环境版本，或分配 CPU 和内存时，使用 [v2 实验规划和本机执行许可](gpu-planning.md)。`gpu-plan` 根据队列版本选择规划器。`gpu-permit` 和 `gpu-permit-status` 仅处理本机许可，`gpu-delegate` 仅接收下文的 v1 队列。
 
+已登记的 Windows 维护端可通过[单节点远端执行试点](gpu-execution.md)显式投递和查询 v2 许可。试点只运行固定的 CPU 验收任务，不会占用真实显卡。
+
 ## 开发入口
 
 轻量调度器的开发分支是 `feature/lightweight-scheduler`。Bridge 客户端与节点服务分别启用。仅检出源码或运行 Bridge 不会在节点上安装服务。

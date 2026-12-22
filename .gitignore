@@ -70,3 +70,8 @@
 !/src/agent_bridge/scheduler/planning.py
 !/tests/test_planning.py
 !/docs/gpu-planning.md
+!/src/agent_bridge/scheduler/execution.py
+!/src/agent_bridge/scheduler/dispatch.py
+!/src/agent_bridge/scheduler/pilot.py
+!/tests/test_execution.py
+!/docs/gpu-execution.md

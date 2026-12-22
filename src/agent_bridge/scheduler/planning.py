@@ -24,6 +24,9 @@ def arguments(modes):
     cmd.add_argument("--approve-sha256", required=True)
     status = modes.add_parser("gpu-permit-status", help="Verify a local permit by original ID")
     status.add_argument("--operation-id", required=True)
+    for name in ("gpu-plan", "gpu-permit", "gpu-permit-status", "gpu-execute", "gpu-execution-status"):
+        modes.choices[name].add_argument("--pilot", action="store_true",
+                                         help="Use the isolated CPU proof ledger")
 
 
 def integer(value, low=1, high=2**31-1):
@@ -38,6 +41,37 @@ def experiment(job):
 def profile(task, versions):
     exact(versions, VERSIONS, "invalid_experiment_versions")
     return (gpu.label(task), *(gpu.label(versions[key]) for key in sorted(VERSIONS)))
+
+
+def validate_job(job, pools):
+    """Apply the same job constraints during planning and remote admission."""
+    exact(job, {"task", "operation_id", "params", "versions", "repeat",
+                "requires", "authorization", "preferred"}, "invalid_experiment")
+    op = uid(job["operation_id"])
+    profile(job["task"], job["versions"])
+    integer(job["repeat"], 0)
+    params = job["params"]
+    need(type(params) is dict and len(params) <= 64 and "seed" in params and "repeat" not in params,
+         "invalid_experiment_parameters")
+    integer(params["seed"], 0, 2**63-1)
+    for key, value in params.items():
+        gpu.label(key)
+        integer(value, 1-2**63, 2**63-1)
+    req, auth = job["requires"], job["authorization"]
+    exact(req, {"min_free_mib", "cpu_cores", "memory_mib", "runtime_seconds"},
+          "invalid_requirements")
+    for value in req.values():
+        integer(value)
+    exact(auth, {"targets", "expires_at", "max_runtime_seconds"}, "invalid_authorization")
+    integer(auth["expires_at"], high=2**63-1)
+    integer(auth["max_runtime_seconds"])
+    need(req["runtime_seconds"] <= auth["max_runtime_seconds"], "runtime_exceeds_authorization")
+    allowed = auth["targets"]
+    need(type(allowed) is list and 1 <= len(allowed) <= len(pools)
+         and all(type(t) is str and t in pools for t in allowed)
+         and len(set(allowed)) == len(allowed), "invalid_authorized_targets")
+    need(job["preferred"] is None or job["preferred"] in allowed, "unauthorized_preference")
+    return op
 
 
 def validate(data, targets):
@@ -66,32 +100,7 @@ def validate(data, targets):
     need(type(jobs) is list and 1 <= len(jobs) <= 1024, "invalid_gpu_jobs")
     ids, seen = set(), set()
     for job in jobs:
-        exact(job, {"task", "operation_id", "params", "versions", "repeat",
-                    "requires", "authorization", "preferred"}, "invalid_experiment")
-        op = uid(job["operation_id"])
-        profile(job["task"], job["versions"])
-        integer(job["repeat"], 0)
-        params = job["params"]
-        need(type(params) is dict and len(params) <= 64 and "seed" in params and "repeat" not in params,
-             "invalid_experiment_parameters")
-        integer(params["seed"], 0, 2**63-1)
-        for key, value in params.items():
-            gpu.label(key)
-            integer(value, 1-2**63, 2**63-1)
-        req, auth = job["requires"], job["authorization"]
-        exact(req, {"min_free_mib", "cpu_cores", "memory_mib", "runtime_seconds"},
-              "invalid_requirements")
-        for value in req.values():
-            integer(value)
-        exact(auth, {"targets", "expires_at", "max_runtime_seconds"}, "invalid_authorization")
-        integer(auth["expires_at"], high=2**63-1)
-        integer(auth["max_runtime_seconds"])
-        need(req["runtime_seconds"] <= auth["max_runtime_seconds"], "runtime_exceeds_authorization")
-        allowed = auth["targets"]
-        need(type(allowed) is list and 1 <= len(allowed) <= len(pools)
-             and all(type(t) is str and t in pools for t in allowed)
-             and len(set(allowed)) == len(allowed), "invalid_authorized_targets")
-        need(job["preferred"] is None or job["preferred"] in allowed, "unauthorized_preference")
+        op = validate_job(job, pools)
         identity = experiment(job)
         need(op not in ids and identity not in seen, "duplicate_experiment")
         ids.add(op)
