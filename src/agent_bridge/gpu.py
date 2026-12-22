@@ -22,7 +22,8 @@ def arguments(modes):
     ):
         cmd = modes.add_parser(name, help=help_text)
         cmd.add_argument("--queue", type=Path, required=True)
-        cmd.add_argument("--snapshot", type=Path, action="append", required=True)
+        cmd.add_argument("--snapshot", type=Path, action="append", required=name == "gpu-delegate",
+                         default=[])
         cmd.add_argument("--also-target", action="append", default=[])
         if name == "gpu-delegate":
             for key in ("operation-id", "approve-sha256", "context", "project", "task"):
@@ -295,12 +296,17 @@ def run(args, registry, route, parser):
     label(args.target)
     ledger = None
     pilot_mode = getattr(args, "pilot", False)
+    pool_mode = args.action == "gpu-pool-status" or getattr(args, "pool", False)
     if registry is not None:
-        folder = safe_path(registry.parent / ("gpu-pilot" if pilot_mode else "gpu-intents"))
+        domain = "gpu-live" if pool_mode else ("gpu-pilot" if pilot_mode else "gpu-intents")
+        folder = safe_path(registry.parent / domain)
         if folder.exists():
             need(folder.is_dir(), "invalid_gpu_intents_directory")
             ledger = folder
     from .scheduler import planning
+    if args.action == "gpu-pool-status":
+        from .scheduler import live
+        return live.probe(ledger, registry, args.target, route, parser)
     if args.action in ("gpu-execute", "gpu-execution-status"):
         from .scheduler import dispatch
         return dispatch.run(args, registry, ledger, route, parser)
@@ -323,6 +329,10 @@ def run(args, registry, route, parser):
                      "gpu_receipt_target_mismatch")
                 report["local_intent_matched"] = True
         return report
+    if pool_mode:
+        from .scheduler import live
+        return live.plan(args, ledger, registry, route, parser, load(args.queue, MIB))
+    need(bool(args.snapshot), "gpu_snapshot_required")
     need(len(args.snapshot) <= 16, "too_many_gpu_snapshots")
     data = load(args.queue, MIB)
     documents = [load(path, 2 * MIB if len(args.snapshot) > 1 else 33 * MIB)

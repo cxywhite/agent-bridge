@@ -18,7 +18,7 @@ def request(seed=1):
 def device():
     return dict(index=0, uuid="GPU-" + str(uuid4()), minor=0, process_count=0,
                 utilization=0, compute_mode="Default", mig_enabled=False,
-                free_bytes=8 * pool.GIB)
+                free_bytes=8 * pool.GIB, total_bytes=8 * pool.GIB, used_bytes=0, reserved_bytes=0)
 
 
 def sample(card):
@@ -129,7 +129,8 @@ class SchedulerTests(TestCase):
         xml = f"""<nvidia_smi_log><gpu><uuid>{self.card['uuid']}</uuid>
           <minor_number>0</minor_number><processes/>
           <utilization><gpu_util>0 %</gpu_util></utilization>
-          <fb_memory_usage><total>8 GiB</total><free>7 GiB</free></fb_memory_usage>
+          <fb_memory_usage><total>8 GiB</total><reserved>768 MiB</reserved>
+          <used>256 MiB</used><free>7 GiB</free></fb_memory_usage>
           <mig_mode><current_mig>Disabled</current_mig></mig_mode>
           <compute_mode>Default</compute_mode></gpu></nvidia_smi_log>"""
         snap = pool.parse_snapshot(xml, 100, 1000)

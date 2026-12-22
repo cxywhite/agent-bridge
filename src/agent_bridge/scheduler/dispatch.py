@@ -14,6 +14,7 @@ from . import execution, planning
 
 
 def arguments(modes):
+    modes.add_parser("gpu-pool-status", help="Read registered GPU pool capacity without reserving")
     run = modes.add_parser("gpu-execute", help="Deliver one reviewed v2 permit to a provisioned node")
     run.add_argument("--queue", type=Path, required=True)
     run.add_argument("--operation-id", required=True)
@@ -66,7 +67,11 @@ for root,dirs,files in os.walk(src,followlinks=False):
 assert seen==manifest['files']
 os.chdir(base)
 sys.path.insert(0,str(src))
-from agent_bridge.scheduler.pilot import handle
+if manifest['schema']=='bridge-live-pool/1':
+ from agent_bridge.scheduler.live import handle
+else:
+ assert manifest['schema']=='bridge-node/1'
+ from agent_bridge.scheduler.pilot import handle
 from agent_bridge.protocol.core import encoded
 sys.stdout.buffer.write(encoded(handle(base,manifest,req['verb'],req['packet']))+b'\n')
 '''
@@ -75,6 +80,7 @@ sys.stdout.buffer.write(encoded(handle(base,manifest,req['verb'],req['packet']))
 def endpoint(ledger, target, registry):
     need(sys.platform == "win32" and sys.flags.isolated and sys.dont_write_bytecode and __debug__,
          "owner_windows_entry_required")
+    need(ledger is not None, "missing_execution_ledger")
     path = ledger / "endpoints" / (gpu.label(target) + ".json")
     cfg = gpu.load(path, 4096)
     exact(cfg, {"target", "node", "alias", "binding", "release", "manifest", "identity"},
@@ -145,6 +151,11 @@ def reconcile(ledger, permit, cfg, verb, send, *, packet=None):
             need(job["params"]["case"] == 0 and row["assignment"]["uuid"] == pilot.CARD
                  and row["result_sha256"] == pilot.proof(job["params"]["seed"], job["repeat"]),
                  "pilot_result_mismatch")
+        else:
+            from . import live
+            if packet["job"]["task"] == live.TASK:
+                need(row["assignment"]["uuid"] != pilot.CARD and
+                     row["result_sha256"] == digest(live.payload(packet["job"])), "pool_result_mismatch")
     if row["state"] in execution.TERMINAL:
         try:
             planning.persist(final, row)
@@ -177,4 +188,13 @@ def run(args, registry, ledger, route, parser):
     need(len(jobs) == 1, "execution_job_missing")
     packet = dict(schema=execution.REQUEST, decision=permit["decision"], job=jobs[0],
                   approve_sha256=args.approve_sha256)
+    if getattr(args, "pool", False):
+        from . import live
+        live.workload(jobs[0], target)
+        execution.checked_request(packet, target, cfg["node"])
+        need(permit["state"] == "recorded", "expired_execution")
+        need(not safe_path(ledger / "executions" / (op + ".intent.json")).exists(),
+             "execution_exists_query_original_id")
+        report = live.probe(ledger, registry, target, route, parser, jobs[0])
+        need(report["state"] == "candidate", "live_pool_unavailable")
     return reconcile(ledger, permit, cfg, "submit", send, packet=packet)

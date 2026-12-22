@@ -29,7 +29,8 @@ def capacity(budget, slot):
 def synthetic_device():
     return dict(sampled_monotonic=time.monotonic(), devices=[
         dict(uuid=CARD, minor=0, index=0, mig_enabled=False, process_count=0,
-             free_bytes=gpu.MIB, utilization=0, compute_mode="Default")])
+             free_bytes=gpu.MIB, total_bytes=gpu.MIB, used_bytes=0, reserved_bytes=0,
+             utilization=0, compute_mode="Default")])
 
 
 def proof(seed, repeat):

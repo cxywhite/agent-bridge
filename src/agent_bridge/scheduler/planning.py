@@ -18,15 +18,16 @@ VERSIONS = {"code", "model", "dataset", "environment"}
 def arguments(modes):
     cmd = modes.add_parser("gpu-permit", help="Record one reviewed v2 placement locally; no send")
     cmd.add_argument("--queue", type=Path, required=True)
-    cmd.add_argument("--snapshot", type=Path, action="append", required=True)
+    cmd.add_argument("--snapshot", type=Path, action="append", default=[])
     cmd.add_argument("--also-target", action="append", default=[])
     cmd.add_argument("--operation-id", required=True)
     cmd.add_argument("--approve-sha256", required=True)
     status = modes.add_parser("gpu-permit-status", help="Verify a local permit by original ID")
     status.add_argument("--operation-id", required=True)
     for name in ("gpu-plan", "gpu-permit", "gpu-permit-status", "gpu-execute", "gpu-execution-status"):
-        modes.choices[name].add_argument("--pilot", action="store_true",
-                                         help="Use the isolated CPU proof ledger")
+        domain = modes.choices[name].add_mutually_exclusive_group()
+        domain.add_argument("--pilot", action="store_true", help="Use the isolated CPU proof ledger")
+        domain.add_argument("--pool", action="store_true", help="Use a registered live GPU pool")
 
 
 def integer(value, low=1, high=2**31-1):
@@ -133,10 +134,14 @@ def conflict(ledger, job, identity):
     return None
 
 
-def plan(data, targets, documents, now, ledger=None):
+def plan(data, targets, documents, now, ledger=None, *, live_inventory=None):
     profiles = validate(data, targets)
     pools = data["pools"]
-    slots, states = gpu.inventory(pools, gpu.records(documents), now)
+    if live_inventory is None:
+        slots, states = gpu.inventory(pools, gpu.records(documents), now)
+    else:
+        need(not documents, "conflicting_gpu_sources")
+        slots, states = live_inventory
     remaining = {t: [p["cpu_cores"], p["memory_mib"]] for t, p in pools.items()}
     for target, pool in pools.items():
         if not 0 <= now - pool["observed_at"] < 90:

@@ -75,3 +75,6 @@
 !/src/agent_bridge/scheduler/pilot.py
 !/tests/test_execution.py
 !/docs/gpu-execution.md
+!/src/agent_bridge/scheduler/live.py
+!/tests/test_live.py
+!/docs/gpu-live.md

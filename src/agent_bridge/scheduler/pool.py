@@ -71,10 +71,14 @@ def parse_snapshot(xml, sampled_monotonic, sampled_unix):
             utilization = int(match[1]) if match else None
             total = byte_quantity(node.findtext('fb_memory_usage/total'))
             free = byte_quantity(node.findtext('fb_memory_usage/free'))
-            require(0 <= free <= total and total > 0, 'invalid_memory_state')
+            used = byte_quantity(node.findtext('fb_memory_usage/used'))
+            reserved = byte_quantity(node.findtext('fb_memory_usage/reserved', '0 B'))
+            require(0 <= free <= total and total > 0 and
+                    abs(total - free - used - reserved) <= 4 * 1024**2, 'invalid_memory_state')
             mig = node.findtext('mig_mode/current_mig')
             devices.append(dict(index=index, uuid=uuid, minor=minor, name=node.findtext('product_name'),
-                                total_bytes=total, free_bytes=free, utilization=utilization,
+                                total_bytes=total, free_bytes=free, used_bytes=used,
+                                reserved_bytes=reserved, utilization=utilization,
                                 process_count=process_count, compute_mode=node.findtext('compute_mode'),
                                 mig_enabled=mig not in ('Disabled', 'N/A', '[N/A]')))
         except (ValueError, TypeError, Rejected) as exc:
@@ -120,6 +124,15 @@ def eligible(device, registered, request, snapshot, required_bytes, now=None):
         return 'activity_unknown'
     if device['process_count'] != 0 or not 0 <= device['utilization'] <= 5:
         return 'device_busy'
+    # Container process lists can be empty even when another tenant owns most VRAM.
+    # Driver-reserved memory is separate from application allocations.
+    total, free, used, reserved = (device.get(k) for k in
+                                   ('total_bytes', 'free_bytes', 'used_bytes', 'reserved_bytes'))
+    if (not all(type(v) is int and v >= 0 for v in (total, free, used, reserved))
+            or total <= 0 or free > total or abs(total - free - used - reserved) > 4 * 1024**2):
+        return 'memory_unknown'
+    if used > 512 * 1024**2:
+        return 'memory_in_use'
     if device['free_bytes'] < required_bytes:
         return 'insufficient_free_memory'
     return None
