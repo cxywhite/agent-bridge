@@ -65,8 +65,9 @@ def parser():
             sub.add_argument("--operation-id", required=True)
     from . import gpu
     gpu.arguments(modes)
-    from .scheduler import planning
+    from .scheduler import coordinator, planning
     planning.arguments(modes)
+    coordinator.arguments(modes)
     for sub in modes.choices.values():
         sub.allow_abbrev = False
     return p
@@ -109,6 +110,9 @@ def execute(root, args):
 
 
 def route(args, registry, argv):
+    if args.action.startswith("gpu-queue-"):
+        from .scheduler import coordinator
+        return coordinator.run(args, registry)
     if args.action.startswith("gpu-"):
         from . import gpu
         return gpu.run(args, registry, route, parser)

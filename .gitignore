@@ -78,3 +78,6 @@
 !/src/agent_bridge/scheduler/live.py
 !/tests/test_live.py
 !/docs/gpu-live.md
+!/src/agent_bridge/scheduler/coordinator.py
+!/tests/test_coordinator.py
+!/docs/gpu-queue.md
