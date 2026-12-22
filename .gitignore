@@ -66,3 +66,4 @@
 !/src/agent_bridge/scheduler/pool.py
 !/src/agent_bridge/scheduler/router.py
 !/tests/test_scheduler.py
+!/docs/scheduler-design.md
