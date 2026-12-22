@@ -8,6 +8,39 @@ Bridge 根据已有快照给单卡任务选节点。节点 Agent 通过当地已
 | `gpu-delegate` | 同一批输入、一个操作编号、审核摘要和会话信息 | 先核验本地配对并记账，再用已有 `ask` 发出一条消息，可能触发实际计算 |
 | `gpu-status` | 已取回的 Pool v2 客户端 JSON 回执 | 离线核对原请求编号、已有任务编号和执行状态 |
 
+## 开发入口
+
+轻量调度器的开发分支是 `feature/lightweight-scheduler`。Bridge 客户端与节点服务分别启用。仅检出源码或运行 Bridge 不会在节点上安装服务。
+
+| 模块 | 功能与边界 |
+| --- | --- |
+| [observer.py](../src/agent_bridge/scheduler/observer.py) | Linux 上用 NVML 只读采样，提供单次快照和可选的同用户本机订阅 |
+| [router.py](../src/agent_bridge/scheduler/router.py) | 按预期节点名汇总已取得的快照，保留采样时效，拒绝身份错配 |
+| [gpu.py](../src/agent_bridge/gpu.py) | Windows 和 Linux 共用的队列规划、单项委托及回执核对 |
+| [broker.py](../src/agent_bridge/scheduler/broker.py) | 节点侧一轮调度，校验请求、跳过已知任务和本池持有的卡、优先识别已经退出的任务 |
+| [pool.py](../src/agent_bridge/scheduler/pool.py) | Linux 上解析设备状态、按 UUID 与设备次编号核对身份、取得每卡文件锁并重新查询 |
+
+### 获取单次观察结果
+
+在已授权的 Linux GPU 节点、项目根目录中使用以下形式。将 `lab-one` 换成实际登记的观察器名称。命令向标准输出写入一份可供 `gpu-plan` 使用的 JSON，随后退出。容器视图只代表容器能看到的设备。
+
+```sh
+python3 -I -B src/agent_bridge/scheduler/observer.py once --node lab-one --scope container
+```
+
+可选的 `serve`、`snapshot`、`wait`、`watch` 使用同一台 Linux 机器上的抽象 Unix 套接字，双方检查 UID。`--state` 在观察器脚本中表示已存在的用户私有目录，用于区分实例。观察历史仅存内存，重启产生新 epoch。节点之间仍使用获授权的现有通道传递快照。协调端无需加载 NVML，不会根据快照字段执行 SSH 命令。
+
+### 节点池的接入范围
+
+本分支提供可复用的选卡和调度代码。具体节点的服务安装器、任务执行器、授权策略、运行环境与历史队列由部署方独立管理。原有 Pool v2 客户端继续处理真实的提交和状态请求。这里的模块不接管运行中的服务。
+
+1. 节点服务先校验本地任务登记、租约、配额、运行资格及主机余量。对通过检查的任务提供可信显存预算。队列的 `min_free_mib` 只供发起端参考。
+2. 每轮创建一个 `DispatchPass`，传入登记的设备、私有锁目录、已知任务编号和指纹、已持有的卡。每个任务调用一次 `consider`。未获准的任务传入 `required_bytes=None`。忙碌或查询不明时继续等待。候选发现缓存最多使用 5 秒，锁定后始终重新查询。
+3. 获得 `Reservation` 后由节点服务保管锁、持久记账、隔离执行。确认任务退出后释放锁，再调用 `released` 刷新本轮状态。文件锁只协调共用该锁目录的调度进程。外部任务仍可能同时启动。
+4. 长队列中应在候选之间检查已运行任务。先检查进程是否已退出，再判断超时。该逻辑源自长队列修复候选，离线测试不能证明生产吞吐已改善。
+
+[节点测试](../tests/test_scheduler.py) 将合成的观察器输出送入 Bridge 规划器和节点请求校验器，另测 80 项等待队列、缓存失效、锁后复查和锁竞争。运行方式见文末。
+
 ## 准备队列
 
 将各节点已登记的任务类型和独立实验参数写入本地私有的 `queue.json`。下例使用虚构的节点与任务。替换示例编号，为每个新任务分配独立的标准 UUID。

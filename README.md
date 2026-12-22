@@ -27,6 +27,8 @@ python -I -B bridge.py --target demo check
 
 ## 可选的 GPU 任务调度
 
+轻量调度器在 `feature/lightweight-scheduler` 分支开发。节点侧的 [GPU Observer 和 GPU Pool](src/agent_bridge/scheduler/) 与发起端共用一个仓库。普通消息与文件命令不会启动节点组件。
+
 用 `gpu-plan` 根据本地观察器快照为单卡任务选择节点。核对计划后，可用 `gpu-delegate` 经已有消息通道委托单项任务，随后用 `gpu-status` 解读节点池回执。发起端无需 GPU，也不新增网络监听。采样、锁定设备和实际执行由独立部署的节点服务负责。参见 [GPU 调度指南](docs/gpu.md)。
 
 ## 发生中断

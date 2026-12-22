@@ -59,3 +59,10 @@
 !/src/agent_bridge/gpu.py
 !/tests/test_gpu.py
 !/docs/gpu.md
+!/src/agent_bridge/scheduler/
+!/src/agent_bridge/scheduler/__init__.py
+!/src/agent_bridge/scheduler/broker.py
+!/src/agent_bridge/scheduler/observer.py
+!/src/agent_bridge/scheduler/pool.py
+!/src/agent_bridge/scheduler/router.py
+!/tests/test_scheduler.py
