@@ -67,3 +67,6 @@
 !/src/agent_bridge/scheduler/router.py
 !/tests/test_scheduler.py
 !/docs/scheduler-design.md
+!/src/agent_bridge/scheduler/planning.py
+!/tests/test_planning.py
+!/docs/gpu-planning.md

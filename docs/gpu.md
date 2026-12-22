@@ -8,6 +8,8 @@ Bridge 根据已有快照给单卡任务选节点。节点 Agent 通过当地已
 | `gpu-delegate` | 同一批输入、一个操作编号、审核摘要和会话信息 | 先核验本地配对并记账，再用已有 `ask` 发出一条消息，可能触发实际计算 |
 | `gpu-status` | 已取回的 Pool v2 客户端 JSON 回执 | 离线核对原请求编号、已有任务编号和执行状态 |
 
+需要匹配代码、模型、数据集和环境版本，或分配 CPU 和内存时，使用 [v2 实验规划和本机执行许可](gpu-planning.md)。`gpu-plan` 根据队列版本选择规划器。`gpu-permit` 和 `gpu-permit-status` 仅处理本机许可，`gpu-delegate` 仅接收下文的 v1 队列。
+
 ## 开发入口
 
 轻量调度器的开发分支是 `feature/lightweight-scheduler`。Bridge 客户端与节点服务分别启用。仅检出源码或运行 Bridge 不会在节点上安装服务。

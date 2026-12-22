@@ -65,6 +65,8 @@ def parser():
             sub.add_argument("--operation-id", required=True)
     from . import gpu
     gpu.arguments(modes)
+    from .scheduler import planning
+    planning.arguments(modes)
     for sub in modes.choices.values():
         sub.allow_abbrev = False
     return p

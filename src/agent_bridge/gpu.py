@@ -297,6 +297,9 @@ def run(args, registry, route, parser):
         if folder.exists():
             need(folder.is_dir(), "invalid_gpu_intents_directory")
             ledger = folder
+    from .scheduler import planning
+    if args.action == "gpu-permit-status":
+        return planning.status(ledger, args.target, args.operation_id)
     if args.action == "gpu-status":
         op = uid(args.operation_id)
         report = status(op, load(args.receipt, 16 * MIB))
@@ -305,6 +308,7 @@ def run(args, registry, route, parser):
             path = safe_path(ledger / (op + ".json"))
             if path.exists():
                 intent = load(path, 4096)
+                need("decision" not in intent, "use_gpu_permit_status")
                 need(intent.get("operation_id") == op and intent.get("target") == args.target,
                      "gpu_receipt_target_mismatch")
                 report["local_intent_matched"] = True
@@ -313,7 +317,15 @@ def run(args, registry, route, parser):
     data = load(args.queue, MIB)
     documents = [load(path, 2 * MIB if len(args.snapshot) > 1 else 33 * MIB)
                  for path in args.snapshot]
-    report = plan(data, [args.target, *args.also_target], documents, time.time(), ledger)
+    targets = [args.target, *args.also_target]
+    if data.get("schema") == planning.QUEUE:
+        need(args.action in ("gpu-plan", "gpu-permit"), "v2_delegation_unavailable")
+        report = planning.plan(data, targets, documents, time.time(), ledger)
+        if args.action == "gpu-plan":
+            return report
+        return planning.issue(args, ledger, report, route, parser, registry)
+    need(args.action != "gpu-permit", "v2_queue_required")
+    report = plan(data, targets, documents, time.time(), ledger)
     if args.action == "gpu-plan":
         return report
     need(args.action == "gpu-delegate", "unknown_gpu_action")
