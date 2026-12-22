@@ -56,3 +56,6 @@
 !/docs/release.md
 !/src/agent_bridge/rollout.py
 !/tests/test_rollout.py
+!/src/agent_bridge/gpu.py
+!/tests/test_gpu.py
+!/docs/gpu.md
