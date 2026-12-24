@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 
+from . import diagnostics
 from .sessions import client_v2
 from .protocol.core import digest, Fault, encoded, need, read_json, safe_path, uid
 from .protocol.message_v2 import contract, strict_json
@@ -20,6 +21,8 @@ def parser():
     modes.add_parser("check", help="Check local binding without opening a connection")
     for name in ("status", "tasks", "capabilities", "reconnect", "stop"):
         modes.add_parser(name)
+    for key in ("context", "project", "task"):
+        modes.choices["tasks"].add_argument("--" + key, help="Exact local history filter")
     for name in ("ask", "continue-task"):
         cmd = modes.add_parser(name)
         if name == "ask":
@@ -30,6 +33,7 @@ def parser():
         else:
             cmd.add_argument("--from-operation", required=True)
         cmd.add_argument("--operation-id")
+        cmd.add_argument("--checks", default=argparse.SUPPRESS, help="Explicit outcome/1 check IDs, comma-separated")
         body = cmd.add_mutually_exclusive_group(required=True)
         body.add_argument("--text")
         body.add_argument("--task-file", type=Path)
@@ -38,6 +42,9 @@ def parser():
         cmd.add_argument("--operation-id", required=True)
         if name == "wait":
             cmd.add_argument("--timeout", type=float, default=180)
+            cmd.add_argument("--observe-progress", action="store_true", default=argparse.SUPPRESS,
+                             help="Read bound DSH stage markers once after this wait")
+            cmd.add_argument("--after-seq", type=int, default=argparse.SUPPRESS)
     for name in ("upload", "transfer-status", "resume-transfer", "download",
                  "publish-result", "link-artifact"):
         cmd = modes.add_parser(name)
@@ -103,10 +110,25 @@ def execute(root, args):
     request = {k: v for k, v in vars(args).items()
                if k not in ("target", "state") and v is not None}
     if request.get("task_file"):
-        path = safe_path(request.pop("task_file"))
-        need(path.stat().st_size <= 65536, "task_file_too_large")
-        request["contract"] = contract(strict_json(path.read_bytes()))
+        with diagnostics.during("local_input", "not_submitted"):
+            path = safe_path(request.pop("task_file"))
+            need(path.stat().st_size <= 65536, "task_file_too_large")
+            request["contract"] = contract(strict_json(path.read_bytes()))
     return call(root, request, start=action != "stop")
+
+
+def filtered_tasks(rows, filters):
+    need(type(rows) is list, "invalid_task_history")
+    result = []
+    for row in rows:
+        need(type(row) is dict and all(type(row.get(key)) is str for key in filters),
+             "invalid_task_history")
+        if all(row[key] == value for key, value in filters.items()):
+            status = row.get("status")
+            need(type(status) is str and status and len(status) <= 64
+                 and status.isascii() and status.replace("_", "").isalnum(), "invalid_task_status")
+            result.append(dict(operation_id=uid(row.get("operation_id")), status=status))
+    return result
 
 
 def route(args, registry, argv):
@@ -118,16 +140,59 @@ def route(args, registry, argv):
         return gpu.run(args, registry, route, parser)
     if args.action == "wait":
         need(0 < args.timeout <= 1800, "invalid_timeout")
+    with diagnostics.during("local_binding", "not_submitted"):
+        root, adapter, entry = binding(args, registry)
+        if any(hasattr(args,k) for k in ('checks','observe_progress','after_seq')):
+            need(adapter and registry, 'pinned_observer_required')
+    filters = {}
+    if args.action == "tasks":
+        filters = {k: v for k in ("context", "project", "task") if (v := getattr(args, k)) is not None}
+        if filters:
+            with diagnostics.during("local_input", "not_submitted"):
+                need(entry is None, "task_filters_require_v2")
+                need(all(v.strip() for v in filters.values()), "empty_task_filter")
+            if adapter:
+                # The pinned client has no filter flags. Never forward user text or
+                # write its unfiltered response to stdout on this path.
+                cmd = [sys.executable, "-B", str(adapter), "--target", args.target, "tasks"]
+                rows = diagnostics.adapter(cmd, args, capture_tasks=True)
+                return filtered_tasks(rows, filters)
+    if entry is not None:
+        from .platforms import native
+        return native.run(entry, args)
+    if args.action == "check":
+        return dict(target=args.target, binding="verified", network=False,
+                    client="pinned" if adapter else "package")
+    if adapter:
+        # Reuse the existing broker and operation ledger. Never clone their state.
+        if hasattr(args,'checks'):
+            from . import paired_observation
+            return paired_observation.send(root, registry, adapter, args)
+        if registry and args.action in ('wait','query'):
+            from . import paired_observation
+            return paired_observation.receive(root, registry, adapter, args)
+        return diagnostics.adapter([sys.executable, "-B", str(adapter), *argv], args)
+    if sys.platform == "linux":
+        from .platforms.linux import private_dir
+        with diagnostics.during("local_binding", "not_submitted"):
+            private_dir(root)
+        os.umask(0o077)
+    if filters:
+        rows = execute(root, argparse.Namespace(action="tasks"))
+        return filtered_tasks(rows, filters)
+    return execute(root, args)
+
+
+def binding(args, registry):
     if registry is not None and registry.exists():
         need(args.state is None, "registered_routes_do_not_take_state")
         config = read_json(registry)
         need(config["platform"] == sys.platform, "wrong_local_platform")
         if config["kind"] == "native":
-            from .platforms import native
             need(sys.platform == "linux", "linux_required")
             entry = config["routes"].get(args.target)
             need(entry and entry["target"] == args.target, "native_target_mismatch")
-            return native.run(entry, args)
+            return None, None, entry
         need(config["kind"] == "pinned" and os.name == "nt", "wrong_route_type")
         legacy = safe_path(config["registry"])
         need(legacy.is_file() and digest(legacy.read_bytes()) == config["sha256"],
@@ -139,17 +204,7 @@ def route(args, registry, argv):
     need(not args.action.startswith("peer-") and args.action != "plan-transfer" and
          getattr(args, "conversation", None) is None and not getattr(args, "remote", False),
          "native_action_only")
-    if args.action == "check":
-        return dict(target=args.target, binding="verified", network=False,
-                    client="pinned" if adapter else "package")
-    if adapter:
-        # Reuse the existing broker and operation ledger. Never clone their state.
-        return subprocess.run([sys.executable, "-B", str(adapter), *argv], check=False).returncode
-    if sys.platform == "linux":
-        from .platforms.linux import private_dir
-        private_dir(root)
-        os.umask(0o077)
-    return execute(root, args)
+    return root, adapter, None
 
 
 def main(argv=None, *, registry=None):
@@ -161,9 +216,7 @@ def main(argv=None, *, registry=None):
             return result
         sys.stdout.buffer.write(encoded(result) + b"\n")
         return 0
-    except (Fault, OSError, ValueError, TypeError, KeyError, EOFError) as exc:
-        error = {"error": str(exc) if isinstance(exc, Fault) else type(exc).__name__}
-        if hasattr(exc, "transfer_id"):
-            error["transfer_id"] = exc.transfer_id
+    except (Fault, OSError, ValueError, TypeError, KeyError, EOFError, subprocess.SubprocessError) as exc:
+        error = diagnostics.describe(exc, args.action)
         print(json.dumps(error), file=sys.stderr)
-        return 1
+        return getattr(exc, "exit_code", 1)

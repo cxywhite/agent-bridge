@@ -1,5 +1,32 @@
 # 开发与验证
 
+## 提交 Issue
+
+用户和 Agent 共用[统一反馈模板](.github/ISSUE_TEMPLATE/feedback.md)。先在 [Issues](https://github.com/cxywhite/agent-bridge/issues) 搜索相同现象和错误码。有相同问题时优先在原帖补充新证据。每条新 Issue 聚焦一个问题。
+
+- **网页提交**　在 GitHub 的 New issue 页面选择“问题反馈与改进建议”。如果当前默认分支还没有该模板，可从上方链接复制正文。
+- **Agent、CLI 或 API 提交**　读取同一文件，从第一个 `##` 标题开始填写正文，省略文件头和 HTML 注释。标题使用 `[类型][模块] 一句话描述`。Agent 未获发布授权时只生成草稿。
+- **提交前检查**　对照[安全边界](SECURITY.md)检查标题、正文和附件。仅保留最小脱敏示例，明确区分实际使用的版本、查阅的代码版本和未经验证的推测。结果不明时按原编号核对，避免为复现问题重复投递。
+
+例如，下面是一条根据模拟事件整理的反馈。
+
+> **[改进][消息等待] wait 到期后无法判断是否收到新事件**
+>
+> **场景与影响**　调用方等待耗时任务，无法判断本次等待是否耗尽。
+>
+> **版本与入口**　Windows 兼容客户端，版本未知，使用 `wait --timeout 45`。
+>
+> **实际表现与依据**　隔离回放中，连续两次等待都返回 `running`、`seq=8`，退出码均为 0。仅凭这些字段无法判断任务是否仍在推进。
+>
+> **期望行为与验收**　等待到期时返回 `wait.timed_out=true`，保留原状态和序号。再次等待不会提交新任务。
+
+### Agent 如何查重
+
+1. **先读本地模板。** 起草、核对格式和脱敏都可离线完成。需要确认已有反馈时，再查询 GitHub。
+2. **按工具能力查询。** DSH 已注册只读工具 `github_api` 时，传入 `{"path":"/repos/cxywhite/agent-bridge/issues?state=all&per_page=30&page=1"}`。其他客户端可用已授权的 GitHub 连接器或官方 REST API。普通网页走网页工具，禁止向网页、查询参数或其他节点传递 GitHub 凭据。
+3. **先筛选，再读详情。** 排除带 `pull_request` 字段的条目，按标题、状态和错误码筛选。只对候选项按需读取正文和评论，例如 `/repos/cxywhite/agent-bridge/issues/3/comments`。列表可能分页，响应被截断时缩小每页数量并重新核对页码。查询路径可能被记录，避免放入私有信息。
+4. **标明查询范围。** 遇到超时、认证失败、限流、404 或未读完的分页，注明“查重未完成”和已查范围，保留草稿。Git 能读取分支不能证明 API 能读取 Issue。发布或评论需要明确授权和具备写入能力的入口。
+
 ## 轻量调度器
 
 调度相关开发使用 `feature/lightweight-scheduler` 分支。开始前用 `git branch --show-current` 确认分支。节点模块放在 [scheduler](src/agent_bridge/scheduler/)，协调端保留 [gpu.py](src/agent_bridge/gpu.py) 入口。改动时同步维护[调度说明](docs/gpu.md)、测试和逐文件发布清单。只有经单独审阅和批准后才合入 `main` 或部署服务。

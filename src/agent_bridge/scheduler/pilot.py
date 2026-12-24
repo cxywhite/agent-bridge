@@ -21,9 +21,8 @@ def policy(root, manifest):
 
 
 def capacity(budget, slot):
-    # One private slot; check real host headroom twice. A child hard limit bounds memory.
-    return (slot == 0 and budget == BUDGET and len(os.sched_getaffinity(0)) >= 1
-            and pool.host_memory_available()["MemAvailable"] >= 2 * budget["memory_mib"] * gpu.MIB)
+    from . import resources
+    return slot == 0 and budget == BUDGET and resources.admits(budget)
 
 
 def synthetic_device():

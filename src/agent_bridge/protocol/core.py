@@ -131,11 +131,12 @@ class Journal:
 class Engine:
     """Only explicit send dispatches. Recovery observes; it never re-executes."""
 
-    def __init__(self, root, runner):
+    def __init__(self, root, runner, binding=None):
         self.root = safe_path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.log = Journal(self.root / 'events')
         self.runner = runner
+        self.binding = binding
         self.mutex = threading.RLock()
         self.subscribers = []
         self.operations = {}
@@ -150,6 +151,13 @@ class Engine:
     def _apply(self, event):
         op = event.get('operation_id')
         if not op:
+            return
+        if event['kind'] == 'progress':
+            from .progress import validate
+            value = validate(event['progress'])
+            if op in self.operations and self.operations[op]['status'] in ('accepted', 'running'):
+                self.operations[op]['progress_detail'] = value
+                self.operations[op]['seq'] = event['seq']
             return
         if event['kind'] == 'accepted':
             self.operations[op] = dict(event, status='accepted')
@@ -180,20 +188,28 @@ class Engine:
             item = self.operations.get(op)
             if item is None:
                 return dict(status='not_found', operation_id=op)
-            return {k: v for k, v in item.items() if k not in ('text', 'request_hash')}
+            return {k: v for k, v in item.items() if k not in ('text', 'request_hash', 'envelope')}
 
     def submit(self, request):
+        envelope = request.get('envelope')
+        if envelope is not None:
+            from .message_v2 import validate
+            need(self.binding is not None, 'structured_receiver_not_configured')
+            task = validate(envelope, self.binding['target_label'], self.binding['policy_ref'])
+            need(not task['inputs'], 'structured_input_resolver_required')
+            request = dict(operation_id=envelope['operationId'], conversation_id=envelope['conversationId'], text=task['objective'])
         op, conv = (uid(request['operation_id']), uid(request['conversation_id']))
         text = request['text']
         need(isinstance(text, str) and 0 < len(text.encode()) <= MAX_TEXT, 'invalid_text')
-        signature = digest(encoded(dict(conversation_id=conv, text=text)))
+        signature = digest(encoded(envelope if envelope is not None else dict(conversation_id=conv, text=text)))
         with self.mutex:
             if op in self.operations:
                 need(self.operations[op]['request_hash'] == signature, 'operation_conflict')
                 return self.view(op)
             need(conv not in self.busy, 'conversation_busy_or_unknown')
             need(sum((x['status'] in ('accepted', 'running') for x in self.operations.values())) < 4, 'worker_capacity')
-            self._record('accepted', operation_id=op, conversation_id=conv, request_hash=signature, text=text)
+            extra = dict(envelope=envelope) if envelope is not None else {}
+            self._record('accepted', operation_id=op, conversation_id=conv, request_hash=signature, text=text, **extra)
             previous = self.sessions.get(conv)
             threading.Thread(target=self._run, args=(op, conv, text, previous), daemon=True).start()
             return self.view(op)
@@ -201,12 +217,23 @@ class Engine:
     def _run(self, op, conv, text, previous):
         self._record('running', operation_id=op, conversation_id=conv)
         try:
-            if hasattr(self.runner, 'run_operation'):
+            envelope = self.operations[op].get('envelope')
+            if envelope is not None:
+                from .message_v2 import render, outcome
+                task = envelope['message']['parts'][1]['data']
+                need(not task['inputs'], 'structured_input_resolver_required')
+                text = render(task, [], self.root / 'results' / op)
+            if hasattr(self.runner, 'run_with_progress'):
+                from .progress import Producer
+                progress = Producer(lambda row: self._record('progress', operation_id=op, progress=row))
+                session, answer = self.runner.run_with_progress(op, conv, text, previous, progress)
+            elif hasattr(self.runner, 'run_operation'):
                 session, answer = self.runner.run_operation(op, conv, text, previous)
             else:
                 session, answer = self.runner(text, previous)
             need(isinstance(session, str) and isinstance(answer, str) and (len(answer.encode()) <= MAX_TEXT * 2), 'invalid_agent_result')
-            self._record('agent_completed', operation_id=op, conversation_id=conv, agent_session=session, answer=answer)
+            extra = dict(task_result=outcome(answer, task['response'])) if envelope is not None else {}
+            self._record('agent_completed', operation_id=op, conversation_id=conv, agent_session=session, answer=answer, **extra)
         except Exception as error:
             reason = str(error) if re.fullmatch('[A-Z0-9_]{1,160}', str(error)) else type(error).__name__
             self._record('execution_unknown', operation_id=op, conversation_id=conv, reason=reason)
@@ -221,7 +248,15 @@ class Engine:
                     sink(dict(event=event))
                 if sink not in self.subscribers:
                     self.subscribers.append(sink)
-            return dict(protocol='windows-worker-v1', status='ready', cursor=len(self.log.events))
+            extra = {}
+            if self.binding is not None:
+                from .message_v2 import card
+                extra['capabilities'] = card(self.binding)
+                extra['capabilities']['response_formats'] = ['structured-outcome/1', 'structured-outcome/2']
+                extra['capabilities']['features'] = [f for f in extra['capabilities']['features'] if f != 'artifact_receipts']
+            return dict(protocol='windows-worker-v1', status='ready', cursor=len(self.log.events), **extra)
+        if action == 'send-structured':
+            return self.submit(request)
         if action == 'send':
             return self.submit(request)
         if action == 'query':

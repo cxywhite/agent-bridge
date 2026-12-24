@@ -6,6 +6,7 @@ import subprocess
 import sys
 import uuid
 
+from agent_bridge import diagnostics
 from agent_bridge.protocol.core import digest, need, safe_path, uid, new_json, read_json
 
 # Isolated interpreter, only the reviewed client's own folder is added.
@@ -118,7 +119,8 @@ def command(route, args):
 
 
 def run(route, args):
-    verify(route)
+    with diagnostics.during("local_binding", "not_submitted"):
+        verify(route)
     if args.action in ("check", "capabilities"):
         return {"target": args.target, "client": route["kind"], "binding": "local_files_verified",
                 "network": False, "actions": list(ACTIONS[route["kind"]]) +

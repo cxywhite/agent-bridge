@@ -294,9 +294,30 @@ def delegate(args, registry, report, route, parser):
 def run(args, registry, route, parser):
     need(args.state is None, "gpu_does_not_take_state")
     label(args.target)
+    if args.action == 'gpu-inspect':
+        from .scheduler import field
+        from .protocol.core import relative
+        if args.model_name:
+            need(len(relative(args.model_name).parts) == 1, 'model_name_scope')
+        if args.kv_relative:
+            relative(args.kv_relative)
+        primary = field.connect(args, registry, route, parser, args.target)
+        return field.request(primary, args.batch, 'observe', pin=args.approve_sha256,
+                             model=args.model_name, collection=args.collection,
+                             headers=args.headers, kv=args.kv_relative)
+    if args.action == "gpu-preflight":
+        from .scheduler import readiness
+        return readiness.preflight(args, registry, route, parser)
+    if args.action in ("gpu-completion", "gpu-receive"):
+        from .scheduler import field
+        return field.delivery(args, registry, route, parser)
+    if args.action == "gpu-llm":
+        from .scheduler import field
+        return field.llm(args, registry, route, parser)
     ledger = None
     pilot_mode = getattr(args, "pilot", False)
-    pool_mode = args.action == "gpu-pool-status" or getattr(args, "pool", False)
+    probes = ("gpu-pool-status", "gpu-worker-check", "gpu-ouro-header", "gpu-readiness", "gpu-trial")
+    pool_mode = args.action in probes or getattr(args, "pool", False)
     if registry is not None:
         domain = "gpu-live" if pool_mode else ("gpu-pilot" if pilot_mode else "gpu-intents")
         folder = safe_path(registry.parent / domain)
@@ -304,6 +325,18 @@ def run(args, registry, route, parser):
             need(folder.is_dir(), "invalid_gpu_intents_directory")
             ledger = folder
     from .scheduler import planning
+    if args.action == "gpu-trial":
+        from .scheduler import field
+        return field.run(args, registry, route, parser)
+    if args.action == "gpu-ouro-header":
+        from .scheduler import ouro_check
+        return ouro_check.run(args, registry, route, parser)
+    if args.action == "gpu-worker-check":
+        from .scheduler import worker_check
+        return worker_check.run(args, registry, route, parser)
+    if args.action == "gpu-readiness":
+        from .scheduler import readiness
+        return readiness.run(args, registry, route, parser)
     if args.action == "gpu-pool-status":
         from .scheduler import live
         return live.probe(ledger, registry, args.target, route, parser)

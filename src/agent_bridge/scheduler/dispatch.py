@@ -1,7 +1,6 @@
 """Opt-in Windows delivery to a pinned, owner-provisioned Linux pilot."""
 from pathlib import Path
 import re
-import shlex
 import subprocess
 import sys
 import time
@@ -10,11 +9,27 @@ from .. import gpu
 from ..protocol.core import Fault, digest, encoded, need, read_json, safe_path, strict_json_loads, uid
 from ..protocol.message_v2 import exact
 from ..routing import resolve
-from . import execution, planning
+from . import execution, maintenance, planning
 
 
 def arguments(modes):
+    from . import field
+    field.arguments(modes)
     modes.add_parser("gpu-pool-status", help="Read registered GPU pool capacity without reserving")
+    modes.add_parser("gpu-worker-check", help="Check Linux child exits and synthetic locks on CPU only")
+    header = modes.add_parser("gpu-ouro-header", help="Read only the fixed Ouro tensor header")
+    header.add_argument("--collection", required=True, choices=("models", "loop_transformer_model"))
+    audit = modes.add_parser("gpu-readiness", help="Compare two live samples per target, never execute")
+    preflight = modes.add_parser("gpu-preflight", help="Discover registered observation routes offline")
+    for command in (audit, preflight):
+        command.add_argument("--also-target", action="append", default=[])
+        command.add_argument("--gpu-count", type=int, default=1)
+        command.add_argument("--min-free-mib", type=int, default=2048)
+    source = preflight.add_mutually_exclusive_group()
+    source.add_argument("--observe", action="store_true", help="Explicitly request live maintenance samples")
+    source.add_argument("--snapshot", type=Path, help="Read an Observer or Router snapshot offline")
+    preflight.add_argument('--inspection-batch', help='Explicitly select an approved read-only inspection checkout')
+    preflight.add_argument('--inspection-sha256')
     run = modes.add_parser("gpu-execute", help="Deliver one reviewed v2 permit to a provisioned node")
     run.add_argument("--queue", type=Path, required=True)
     run.add_argument("--operation-id", required=True)
@@ -24,13 +39,14 @@ def arguments(modes):
 
 
 # This program is constant. The remote shell never receives a task, path or JSON argument.
-BOOT = r'''
+VERIFY = r'''
 import hashlib, json, os, re, stat, sys
 from pathlib import Path
 assert __debug__ and sys.flags.isolated and sys.dont_write_bytecode and os.geteuid()==0
 os.umask(0o077)
-raw=sys.stdin.buffer.read(65537)
-assert len(raw)<=65536
+limit=65536
+raw=sys.stdin.buffer.read(limit+1)
+assert len(raw)<=limit
 req=json.loads(raw)
 assert set(req)=={'release','manifest','identity','verb','packet'}
 assert re.fullmatch('bridge-execution-[a-z0-9-]{1,48}',req['release'])
@@ -66,6 +82,9 @@ for root,dirs,files in os.walk(src,followlinks=False):
   seen[str(p.relative_to(src))]=sha(read(p))
 assert seen==manifest['files']
 os.chdir(base)
+'''
+
+SETUP = VERIFY + r'''
 sys.path.insert(0,str(src))
 if manifest['schema']=='bridge-live-pool/1':
  from agent_bridge.scheduler.live import handle
@@ -73,7 +92,51 @@ else:
  assert manifest['schema']=='bridge-node/1'
  from agent_bridge.scheduler.pilot import handle
 from agent_bridge.protocol.core import encoded
-sys.stdout.buffer.write(encoded(handle(base,manifest,req['verb'],req['packet']))+b'\n')
+'''
+
+POOL_SCOPE = r'''
+def host_allows(job):
+ import time
+ # An additional upper bound for the fixed legacy CPU/GPU workers. It never
+ # replaces the pinned policy, its approval, or its in-lock device checks.
+ s=maintenance_scope
+ now=time.time()
+ req=job['requires']
+ amount=req['memory_mib']
+ return (isinstance(s,dict) and s['schema']=='bridge-host-scope/1' and s['identity']==maintenance_identity
+         and 0<=now-s['observed_at']<5 and now<s['valid_until']
+         and type(amount) is int and 0<amount<=4096 and type(req['cpu_cores']) is int
+         and req['cpu_cores']==1 and s['memory_bytes']>=2*1048576*amount)
+'''
+
+BOOT = SETUP + POOL_SCOPE + r'''
+if req['verb']=='readiness':
+ import time
+ assert manifest['schema']=='bridge-live-pool/1'
+ limits=req['packet']
+ assert set(limits)=={'cards','minimum'}
+ n,m=limits['cards'],limits['minimum']
+ assert type(n) is int and 1<=n<=32 and type(m) is int and 2048<=m<2**31
+ checks=[]
+ for i in range(2):
+  sample=handle(base,manifest,'capacity',None)
+  assert sample['submitted'] is sample['reserved'] is sample['task_approved'] is False
+  assert sample['target']==manifest['target'] and sample['node']==manifest['node']
+  checks.append(sample['devices'])
+  if not i:time.sleep(0.25)
+ allowed=[{d['index'] for d in sample if d['reason']=='candidate' and d['free_mib']>=m} for sample in checks]
+ stable=sorted(allowed[0]&allowed[1])
+ result=dict(target=manifest['target'],node=manifest['node'],checks=checks,candidates=len(stable),
+             stable=stable,cards=n,minimum=m,remote_clock=int(time.time()*1000),
+             approved=False,submitted=False,reserved=False)
+elif req['verb']=='submit' and not host_allows(req['packet']['job']):
+ # Never fabricate a node receipt outside the registered execution ledger.
+ sys.exit(84)
+else:
+ result=handle(base,manifest,req['verb'],req['packet'])
+ if req['verb']=='capacity' and result['state']=='candidate' and not host_allows(req['packet']):
+  result['state']='waiting_for_capacity'
+sys.stdout.buffer.write(encoded(result)+b'\n')
 '''
 
 
@@ -102,21 +165,29 @@ def endpoint(ledger, target, registry):
 
 
 def exchange(config, container_sha, verb, packet):
-    args = ["C:/Windows/System32/OpenSSH/ssh.exe", "-T", "-o", "BatchMode=yes",
-            "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no", "-o", "ForwardAgent=no",
-            "-o", "ClearAllForwardings=yes", "-o", "ConnectTimeout=8", config["alias"]]
-
-    def call(command, payload):
-        p = subprocess.run(args + [command], input=payload, capture_output=True, timeout=35)
-        need(p.returncode == 0 and len(p.stdout) <= 8192, "execution_transport_reconcile")
-        return p.stdout
-
-    info = call('docker container inspect --format "{{.Id}} {{.State.Running}}" wt_work', b"")
-    match = re.fullmatch(rb"([0-9a-f]{64}) true\r?\n", info)
-    need(match and digest(match[1]) == container_sha, "wrong_execution_container")
-    command = shlex.join(["docker", "exec", "-i", match[1].decode(), "/usr/bin/python3", "-I", "-B", "-c", BOOT])
+    program = BOOT
+    timeout = 35
+    if verb == "phase9":
+        from . import field
+        program = field.program(packet["mode"], packet.get("pin"))
+        if packet["mode"] in ("tests", "launch", "prepare"):
+            timeout = 105
+    elif verb == "worker-check":
+        from .worker_check import PROBE
+        program = SETUP + PROBE
+    elif verb == "ouro-header":
+        from .ouro_check import PROBE
+        program = SETUP + PROBE
     request = {k: config[k] for k in ("release", "manifest", "identity")}
-    return strict_json_loads(call(command, encoded(dict(request, verb=verb, packet=packet))))
+    mode = packet.get("mode") if verb == "phase9" else None
+    raw, prior = maintenance.invoke(config["alias"], container_sha, program,
+                                    encoded(dict(request, verb=verb, packet=packet)), timeout=timeout,
+                                    readonly=mode in ("status", "probe", "observe", "progress") or verb in ("readiness","capacity"),
+                                    with_budget=mode in ("probe", "observe", "launch", "prepare") or verb in ("submit", "capacity"))
+    row = strict_json_loads(raw)
+    if prior and mode in ("status", "probe", "observe", "progress"):
+        row["transport"] = dict(attempts=2, recovered_from=prior, submission_retried=False)
+    return row
 
 
 def reconcile(ledger, permit, cfg, verb, send, *, packet=None):
@@ -142,8 +213,11 @@ def reconcile(ledger, permit, cfg, verb, send, *, packet=None):
              and packet["approve_sha256"] == permit["approve_sha256"], "execution_intent_mismatch")
     try:
         row = execution.verify(send(verb, packet), d)
-    except (OSError, EOFError, ValueError, TypeError, KeyError, Fault, subprocess.SubprocessError, RecursionError):
-        raise Fault("execution_unknown_query_original_id") from None
+    except (OSError, EOFError, ValueError, TypeError, KeyError, Fault, subprocess.SubprocessError, RecursionError) as exc:
+        error = Fault("execution_unknown_query_original_id")
+        if hasattr(exc, "transport_code"):
+            error.transport_code = exc.transport_code
+        raise error from None
     if row["state"] == "completed":
         from . import pilot
         if packet["job"]["task"] == pilot.TASK:

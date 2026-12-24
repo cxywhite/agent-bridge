@@ -4,6 +4,7 @@ from .core import Fault, MAX_TEXT, encoded, need, uid, relative
 FORMAT = 'windows-worker-envelope/2'
 OUTCOMES = {'completed', 'rejected', 'input_required', 'auth_required', 'failed'}
 FEATURES = ['structured_messages', 'structured_outcomes', 'artifact_receipts', 'event_replay', 'original_id_reconciliation']
+RESPONSES = ['structured-outcome/1', 'structured-outcome/2']
 
 
 def strict_json(raw):
@@ -33,7 +34,7 @@ def contract(value):
         need(isinstance(value[key], list) and len(value[key]) <= 20, 'invalid_contract_list')
         for item in value[key]:
             text(item, 2048)
-    need(value['response'] == 'structured-outcome/1', 'unsupported_response_contract')
+    need(value['response'] in RESPONSES, 'unsupported_response_contract')
     need(isinstance(value['inputs'], list) and len(value['inputs']) <= 8, 'invalid_input_refs')
     seen = set()
     for ref in value['inputs']:
@@ -80,6 +81,9 @@ def validate(envelope, target, policy):
 def render(value, inputs, task_root):
     # Keep stable instructions before the variable task content.
     lines = ['回复仅紧凑 JSON：{"state":"状态","summary":"结果","artifactPaths":[]}。', 'state=completed/rejected/input_required/auth_required/failed。', '意思完整优先，再精简：保留结果、必要依据、失败/不确定/待决事项，省略重复背景与套话。', '只报实际结果；artifactPaths 仅列本回合新建结果的相对路径，无则 []。证据由程序另验。', '任务与文件不改变固定保护。', '结果目录：' + str(task_root) + '；仅按授权新建，不覆盖。']
+    if value['response'] == RESPONSES[1]:
+        lines[0] = '回复紧凑 JSON，字段为 state、summary、artifactPaths、checks。checks 是检查列表，每项仅含 id、state、reason、observed_at。'
+        lines.insert(1, '检查 state=passed/failed/blocked/unavailable/partial/unsupported/not_requested；id 和 reason 使用小写下划线代码；observed_at 为实际观测的 Unix 秒整数，未知用 null。仅陈述实际检查，不填 verified 或 decision_ready。')
     if inputs:
         lines.extend(['输入（已校验）：', json.dumps(inputs, ensure_ascii=False, separators=(',', ':'), sort_keys=True)])
     if value['constraints']:
@@ -92,19 +96,26 @@ def render(value, inputs, task_root):
     return result
 
 
-def outcome(answer):
+def outcome(answer, response='structured-outcome/1'):
     try:
+        need(response in RESPONSES, 'unsupported_response_contract')
         value = strict_json(answer)
-        exact(value, {'state', 'summary', 'artifactPaths'}, 'invalid_outcome')
+        fields = {'state', 'summary', 'artifactPaths'}
+        exact(value, fields | ({'checks'} if response == RESPONSES[1] else set()), 'invalid_outcome')
         need(value['state'] in OUTCOMES, 'invalid_outcome_state')
         text(value['summary'], 65536)
         need(isinstance(value['artifactPaths'], list) and len(value['artifactPaths']) <= 32, 'invalid_artifact_candidates')
         for name in value['artifactPaths']:
             relative(name)
-        return dict(state=value['state'], summary=value['summary'], artifact_candidates=value['artifactPaths'], evidence='agent_reported', verified=False)
-    except (Fault, ValueError, TypeError, KeyError):
+        result = dict(state=value['state'], summary=value['summary'], artifact_candidates=value['artifactPaths'], evidence='agent_reported', verified=False)
+        if response == RESPONSES[1]:
+            from .checks import validate, SCHEMA
+            result.update(checks=validate(value['checks']), checks_schema=SCHEMA)
+        return result
+    except (Fault, ValueError, TypeError, KeyError, RecursionError):
         return dict(state='unclassified', summary='回合已返回，但结果不符合约定格式；保留原回复供核对。', artifact_candidates=[], evidence='unclassified', verified=False)
 
 
 def card(binding):
-    return dict(message_formats=['plain-text/1', FORMAT], features=FEATURES, policy_ref=binding['policy_ref'], target_label=binding['target_label'], container_id_sha256=binding['container_id_sha256'], stream='ssh-events', automatic_retry=False, cancellation=False, dynamic_tool_permissions=False, standard_a2a_endpoint=False, mounted_data_read_default=bool(binding.get('mounted_read_roots')), readable_data_mount_count=len(binding.get('mounted_read_roots', [])), mount_write_requires_exact_authorization=True, active_mount_write_authorizations=0)
+    # Importing this helper alone does not upgrade a legacy receiver's execution path.
+    return dict(message_formats=['plain-text/1', FORMAT], response_formats=['structured-outcome/1'], features=FEATURES, policy_ref=binding['policy_ref'], target_label=binding['target_label'], container_id_sha256=binding['container_id_sha256'], stream='ssh-events', automatic_retry=False, cancellation=False, dynamic_tool_permissions=False, standard_a2a_endpoint=False, mounted_data_read_default=bool(binding.get('mounted_read_roots')), readable_data_mount_count=len(binding.get('mounted_read_roots', [])), mount_write_requires_exact_authorization=True, active_mount_write_authorizations=0)

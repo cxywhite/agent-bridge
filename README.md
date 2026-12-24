@@ -2,7 +2,7 @@
 
 从 Windows 或 Linux 向已配对的工作节点委托任务、跟踪回执和传输文件。选择目标时使用本机登记的标签。程序保留原客户端的身份、邮箱、运行记录和传输编号。
 
-[命令指南](docs/usage.md) · [架构与兼容性](docs/architecture.md) · [安全边界](SECURITY.md) · [开发说明](CONTRIBUTING.md)
+[命令指南](docs/usage.md) · [架构与兼容性](docs/architecture.md) · [安全边界](SECURITY.md) · [开发说明](CONTRIBUTING.md) · [提交 Issue](CONTRIBUTING.md#提交-issue)
 
 ## 快速检查
 
@@ -26,6 +26,8 @@ python -I -B bridge.py --target demo check
 查看 [命令指南](docs/usage.md) 了解能力差异。Windows 兼容模式复用已有客户端。Linux 原生模式调用固定版本的通讯录、邮箱、反向委托或增量传输客户端。两端也提供独立的通用 v2 客户端实现。公共代码不包含配对、部署配置、认证材料、历史消息、收件目录或远端服务安装器。
 
 ## 可选的 GPU 任务调度
+
+Windows Agent 可先[按当前聊天找回任务](docs/usage.md#按当前聊天找回任务)，再用 [gpu-preflight](docs/gpu-runtime.md#只读发现资源查询能力) 查看各节点的查询能力。已审核并准备好批次的推理任务使用 [gpu-llm](docs/gpu-worker.md#一条命令执行已登记的推理)。收到回执后按[业务状态](docs/usage.md#windows-下读取业务结果)判断普通消息结果，推理结果按原操作编号对账。
 
 轻量调度器在 `feature/lightweight-scheduler` 分支开发。节点侧的 [GPU Observer 和 GPU Pool](src/agent_bridge/scheduler/) 与发起端共用一个仓库。普通消息与文件命令不会启动节点组件。
 

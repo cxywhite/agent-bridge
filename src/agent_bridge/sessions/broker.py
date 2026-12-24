@@ -9,6 +9,7 @@ import time
 import uuid
 from agent_bridge.protocol.core import Engine, Fault, FileLock, Journal, MAX_TEXT, digest, encoded, need, new_json, read_frame, read_json, uid, write_frame
 from agent_bridge.platforms import ipc
+from agent_bridge import diagnostics
 from . import client_v2
 
 
@@ -58,7 +59,11 @@ class WireClient:
             need(slot['ready'].wait(timeout) and 'result' in slot, 'response_unknown')
             result = slot['result']
             if 'error' in result:
-                raise Fault(result['error'])
+                code = diagnostics.public_code(result['error'])
+                if code not in diagnostics.LEGACY_ERRORS:
+                    code = "remote_error"
+                with diagnostics.during("remote_policy" if code in diagnostics.POLICY else "transport"):
+                    raise Fault(code)
             return result
         finally:
             self.pending.pop(rid, None)
@@ -142,7 +147,13 @@ class Broker:
         self.cursor = max(self.cursor, event['seq'])
         op = event.get('operation_id')
         if op:
-            if event['kind'] == 'artifact_available':
+            if event['kind'] == 'progress':
+                from agent_bridge.protocol.progress import validate
+                value = validate(event['progress'])
+                current = self.results.get(op)
+                if current and current['status'] in ('accepted', 'running'):
+                    current.update(progress_detail=value, seq=event['seq'])
+            elif event['kind'] == 'artifact_available':
                 values = self.results.setdefault(op, {}).setdefault('artifacts', [])
                 if not any((x['artifact_id'] == event['artifact']['artifact_id'] for x in values)):
                     values.append(event['artifact'])
@@ -191,19 +202,20 @@ class Broker:
                     self.connections += 1
                     self.log.add('connected', connection_number=self.connections, target_label=result.get('target_label'), container_id_sha256=result.get('container_id_sha256'))
                     self.ready.set()
+                    self.last_heartbeat = time.monotonic()
                     self.cv.notify_all()
                 # Reconcile pending IDs without submitting them again.
                 for op in list(self.intents):
                     if self.results.get(op, {}).get('status') != 'agent_completed':
                         result = transport.call(dict(action='query', operation_id=op))
-                        with self.cv:
-                            self.results[op] = result
-                            self.cv.notify_all()
+                        self.merge_response(op, result)
                 delay = 1
                 while not self.stop.is_set() and time.monotonic() < self.deadline:
                     if transport.closed.wait(min(30, max(0, self.deadline - time.monotonic()))):
                         break
-                    transport.call(dict(action='ping'), timeout=10)
+                    heartbeat = transport.call(dict(action='ping'), timeout=10)
+                    if heartbeat.get('status') == 'alive':
+                        self.last_heartbeat = time.monotonic()
             except (Fault, OSError, EOFError, ValueError):
                 self.log.add('connection_unavailable')
             finally:
@@ -223,6 +235,20 @@ class Broker:
         if result:
             return {k: v for k, v in result.items() if k not in ('text', 'request_hash', 'envelope')}
         return dict(operation_id=op, status='delivery_unknown' if op in self.sent else 'prepared')
+
+    def merge_response(self, op, result):
+        """A delayed response must not replace a newer event received on the same wire."""
+        with self.cv:
+            current = self.view(op)
+            need(result.get("operation_id") == op and type(result.get("status")) is str,
+                 "operation_response_mismatch")
+            previous, latest = current.get("seq", 0), result.get("seq", 0)
+            need(type(previous) is type(latest) is int, "invalid_operation_sequence")
+            if latest >= previous and (current["status"] != "agent_completed"
+                                       or result["status"] == "agent_completed"):
+                self.results[op] = result
+            self.cv.notify_all()
+            return self.view(op)
 
     def ask(self, request):
         with self.cv:
@@ -262,13 +288,24 @@ class Broker:
             intent = self.intents[op]
         try:
             result = transport.call(client_v2.wire_request(intent))
-            with self.cv:
-                if self.results.get(op, {}).get('status') != 'agent_completed':
-                    self.results[op] = result
-                self.cv.notify_all()
-                return self.view(op)
+            return self.merge_response(op, result)
         except (Fault, OSError, EOFError):
             return self.view(op)
+
+    def error_report(self, request, exc):
+        # A supplied ID alone is not proof that a record exists.
+        action = request.get("action")
+        op = diagnostics.identifier(request.get("operation_id"))
+        with self.cv:
+            if op and op in self.intents:
+                exc.operation_id = op
+                if action in ("ask", "dispatch", "continue-task"):
+                    status = self.view(op)["status"]
+                    if status in ("accepted", "running", "agent_completed", "execution_unknown"):
+                        exc.submission = "submitted"
+                    elif op not in self.sent:
+                        exc.submission = "not_submitted"
+        return diagnostics.describe(exc, action)
 
     def handle(self, request):
         action = request.get('action')
@@ -280,6 +317,8 @@ class Broker:
         if action == 'attach-artifact':
             need(self.ready.wait(12), 'connection_unavailable')
             client_v2.verify_peer(self.v2_binding, self.peer)
+            need('artifact_receipts' in self.peer.get('capabilities', {}).get('features', []),
+                 'artifact_capability_missing')
             return self.transport.call(dict(action='attach-artifact', operation_id=uid(request['operation_id']), transfer_id=uid(request['transfer_id'])))
         if action == 'continue-task':
             return client_v2.continue_task(self, request)
@@ -295,20 +334,34 @@ class Broker:
         if action in ('query', 'wait'):
             op = uid(request['operation_id'])
             need(op in self.intents, 'unknown_operation')
-            if action == 'query' and self.ready.is_set():
-                result = self.transport.call(dict(action='query', operation_id=op))
+            if action == 'query':
                 with self.cv:
-                    self.results[op] = result
+                    transport = self.transport if self.ready.is_set() else None
+                if transport is None:
+                    return self.view(op)
+                with diagnostics.during("transport", "not_submitted"):
+                    result = transport.call(dict(action='query', operation_id=op))
+                return self.merge_response(op, result)
             if action == 'wait':
                 timeout = request.get('timeout', 180)
-                need(isinstance(timeout, (int, float)) and 0 < timeout <= 1800, 'invalid_timeout')
-                deadline = time.monotonic() + timeout
+                need(type(timeout) in (int, float) and 0 < timeout <= 1800, 'invalid_timeout')
+                started = time.monotonic()
+                deadline = started + timeout
                 with self.cv:
+                    initial = self.view(op).get("seq")
                     while self.view(op)['status'] not in ('agent_completed', 'execution_unknown'):
                         left = deadline - time.monotonic()
                         if left <= 0:
                             break
                         self.cv.wait(left)
+                    row = self.view(op)
+                    seq = row.get("seq")
+                    advanced = seq > initial if type(initial) is type(seq) is int else None
+                    elapsed = time.monotonic() - started
+                    heartbeat = getattr(self, 'last_heartbeat', None)
+                    return diagnostics.wait_result(row, elapsed, expired=elapsed >= timeout,
+                                                   connected=self.ready.is_set(), advanced=advanced,
+                                                   heartbeat_age=None if heartbeat is None else max(0, time.monotonic()-heartbeat))
             return self.view(op)
         if action == 'reconnect':
             if self.transport:
@@ -335,8 +388,8 @@ def serve(root, config):
                 req = ipc.receive(conn)
                 try:
                     answer = {'result': broker.handle(req)}
-                except (Fault, KeyError, ValueError, TypeError, OSError) as error:
-                    answer = {'error': str(error) if isinstance(error, Fault) else type(error).__name__}
+                except (Fault, KeyError, ValueError, TypeError, OSError, EOFError) as error:
+                    answer = broker.error_report(req, error)
                 ipc.send(conn, answer)
             except (OSError, EOFError, ValueError, connection_auth_error()):
                 pass

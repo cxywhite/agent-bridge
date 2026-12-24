@@ -1,4 +1,5 @@
 """Offline release verification with fresh fixtures, without invoking Git."""
+from pathlib import Path
 from unittest import TestCase
 
 from agent_bridge.release import build, create, valid_files, verify
@@ -18,6 +19,21 @@ class ReleaseTests(TestCase):
     def test_round_trip(self):
         self.assertEqual(verify(self.folder, self.commit, self.digest), self.report)
         self.assertEqual(self.report["verified_files"], len(self.files))
+
+    def test_issue_template_is_included_by_exact_name(self):
+        root = Path(__file__).resolve().parents[1]
+        name = ".github/ISSUE_TEMPLATE/feedback.md"
+        template = (root / name).read_text(encoding="utf-8")
+        self.assertIn("!/" + name, (root / ".gitignore").read_text(encoding="utf-8").splitlines())
+        start, header, body = template.split("---\n", 2)
+        self.assertEqual(start, "")
+        for key in ("name", "about", "title"):
+            self.assertRegex(header, rf'(?m)^{key}: "[^"\n]+"$')
+        self.assertIn("## ", body)
+        valid_files([*self.files, name])
+        for other in ("private.md", "feedback.md.bak", "feedback.yml"):
+            with self.subTest(other=other), self.assertRaisesRegex(ValueError, "outside_release_scope"):
+                valid_files([*self.files, ".github/ISSUE_TEMPLATE/" + other])
 
     def test_no_reuse(self):
         with self.assertRaises(FileExistsError):

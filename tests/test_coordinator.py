@@ -11,7 +11,7 @@ from test_gpu import NOW, device, sample
 from test_planning import job, queue
 
 
-class QueueTests(TestCase):
+class QueueFixture(TestCase):
     def setUp(self):
         self.home = fixture()
         self.reg = self.home / "registry.json"
@@ -61,6 +61,8 @@ class QueueTests(TestCase):
             params.extend(["--snapshot", self.store(doc)])
         return self.call("plan", *params)
 
+
+class QueueTests(QueueFixture):
     def test_deferral_survives_reload_and_does_not_spend_capacity(self):
         self.add(self.a, self.b)
         self.change("hold", 1)
@@ -428,6 +430,32 @@ class QueueTests(TestCase):
         first, second = self.plan()["jobs"]
         self.assertEqual(first["reason"], "incomplete_ledger")
         self.assertEqual(second["reason"], "dependency_pending")
+
+    def check_incompatible_success(self):
+        from agent_bridge.scheduler import execution as ex
+        self.after(self.op)
+        root, d, packet = self.record_permit()
+        self.record_intent(root, packet)
+        card = dict(uuid=device()["uuid"], minor=0, slot=0, started_at=NOW)
+        success = ex.receipt(d, "completed", assignment=card, exit_code=0, result_sha256="f"*64)
+        new_json(root / "executions" / (self.op+".receipt.json"), success)
+        first, second = self.plan()["jobs"]
+        self.assertEqual(first["state"], "reconcile")
+        self.assertEqual(second["reason"], "dependency_pending")
+
+    def test_single_card_execution_cannot_complete_group(self):
+        self.call("add", "--queue", self.store(queue(self.a)), "--gpu-count", "2")
+        self.check_incompatible_success()
+
+    def test_other_node_success_cannot_complete_bound_job(self):
+        self.add(self.a)
+        view = cq.Queue(self.root, ["east", "west"])
+        inputs = dict(resources=dict(schema=cq.RESOURCES, pools=queue(self.a)["pools"]),
+                      documents=[sample("b", device())])
+        view.bind(self.op, "west", view.report(**inputs)["jobs"][0]["placement_sha256"], **inputs)
+        self.check_incompatible_success()
+        with self.assertRaisesRegex(Fault, "ledger_reconcile"):
+            self.change("unbind", 2)
 
     def test_candidate_window_respects_full_runtime(self):
         self.a["authorization"]["expires_at"] = NOW+95

@@ -21,7 +21,12 @@ def verify_peer(binding, result):
     need(peer.get('container_id_sha256') == binding['container_id_sha256'], 'capability_container_mismatch')
     need(peer.get('policy_ref') == binding['policy_ref'], 'capability_policy_mismatch')
     need(FORMAT in peer.get('message_formats', []), 'structured_protocol_not_supported')
-    need(set(['structured_messages', 'artifact_receipts', 'original_id_reconciliation']) <= set(peer.get('features', [])), 'required_capability_missing')
+    need(set(['structured_messages', 'original_id_reconciliation']) <= set(peer.get('features', [])), 'required_capability_missing')
+
+
+def verify_response(peer, response):
+    need(response in peer.get('capabilities', {}).get('response_formats', ['structured-outcome/1']),
+         'response_contract_not_supported')
 
 
 def ask(broker, request):
@@ -45,6 +50,10 @@ def ask(broker, request):
             broker.manager.start()
     need(broker.ready.wait(12), 'connection_unavailable_before_submission')
     verify_peer(broker.v2_binding, broker.peer)
+    verify_response(broker.peer, value['response'])
+    if value['inputs']:
+        need('artifact_receipts' in broker.peer.get('capabilities', {}).get('features', []),
+             'artifact_capability_missing')
     with broker.cv:
         need(not any((old['conversation_id'] == conv and broker.view(oid)['status'] != 'agent_completed' for oid, old in broker.intents.items())), 'conversation_has_unresolved_operation_use_original_id')
         broker.log.add('intent', operation_id=op, request=intent)

@@ -81,8 +81,8 @@ def authorization(base, manifest, job):
 
 
 def headroom():
-    return (len(os.sched_getaffinity(0)) >= BUDGET["cpu_cores"] and
-            pool.host_memory_available()["MemAvailable"] >= 2 * BUDGET["memory_mib"] * gpu.MIB)
+    from . import resources
+    return resources.admits(BUDGET)
 
 
 def inspect(base, manifest, job):
