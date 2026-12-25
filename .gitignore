@@ -3,8 +3,10 @@
 !/.github/
 !/.github/ISSUE_TEMPLATE/
 !/.github/ISSUE_TEMPLATE/feedback.md
+!/.github/pull_request_template.md
 !/.github/workflows/
 !/docs/
+!/docs/project-status.md
 !/examples/
 !/src/
 !/src/agent_bridge/

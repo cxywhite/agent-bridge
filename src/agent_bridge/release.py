@@ -35,7 +35,7 @@ def valid_files(names):
             "incomplete_source")
     require(len({n.lower() for n in names}) == len(names), "duplicate_path")
     for name in names:
-        require(re.fullmatch(r"(?:\.github/workflows/offline\.yml|\.github/ISSUE_TEMPLATE/feedback\.md|\.gitignore|"
+        require(re.fullmatch(r"(?:\.github/workflows/offline\.yml|\.github/ISSUE_TEMPLATE/feedback\.md|\.github/pull_request_template\.md|\.gitignore|"
                              r"README\.md|SECURITY\.md|CONTRIBUTING\.md|bridge\.py|"
                              r"pyproject\.toml|docs/[\w-]+\.md|examples/task\.json|"
                              r"tests/\w+\.py|src/agent_bridge/(?:\w+/)?\w+\.py)",

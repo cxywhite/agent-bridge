@@ -35,6 +35,30 @@ Run `python -I -B tests/run.py` with Python 3.10 or newer. Tests use new synthet
 
 Review each public file before release. The project has no specified open-source license. Confirm the owner's authorization before publishing or redistributing it.
 
+## Prepare a pull request
+
+Use an independent branch and keep the change easy to review. The pull request should describe the user problem, the resulting behavior and the evidence that supports the claim. Keep implementation details in the linked files and keep private site evidence in the local maintenance record.
+
+- State whether the change is `observed`, `reproduced`, `source-backed` or `proposed`.
+- Link the shortest user path, the relevant architecture section and the recovery path.
+- Update examples, links, anchors, diagrams and the public file allowlist together.
+- Run `python -I -B tests/run.py` and record the exact result and platform-specific skips.
+- Check the complete diff, filenames, metadata, commit message and generated release manifest for private paths, credentials, routes, logs and session data.
+- Preserve existing history and recovery records. Do not reset, clean, force-push or replace a unique copy.
+
+The repository includes a [pull request template](.github/pull_request_template.md). A passing local test does not establish remote or node deployment success. Mark those checks separately.
+
+## Public release review
+
+Review the project from four roles before publishing a meaningful change.
+
+1. **First-use review.** Start from the README with no conversation context. Follow one complete path from command to result and recovery.
+2. **Visual review.** Check that diagrams and images explain the surrounding text, that static first frames are readable and that research figures keep units and conditions clear.
+3. **Content and integrity review.** Check versions, links, anchors, examples, capability labels, evidence scope, data ranges and release files.
+4. **Independent challenge review.** Look for claims that mix implemented and proposed behavior, missing denominators, unreproducible demonstrations, incorrect navigation and private information.
+
+Record repeated comments, historical notes, conditional risks and confirmed defects separately. A review count is not a defect count.
+
 ## Close out remote tests
 
 Before testing, choose a private directory outside mounts in your own container. Record version, batch, estimated writes and free space. Inventory new artifacts after every run, including failures and interruptions. **Only confirmed idle temporary samples with explicit move authorization go into private `trash` for manual review.** Never delete remote files or let releases, scripts or services clear directories automatically.

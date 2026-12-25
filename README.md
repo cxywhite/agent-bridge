@@ -1,8 +1,20 @@
 # Agent Bridge
 
-Delegate work from Windows or Linux to a paired machine, follow the original request across reconnects, and verify the files that come back. An optional GPU scheduler helps one person run experiments on shared nodes.
+Agent Bridge is a lightweight tool for one person or a small team to delegate work from Windows or Linux to a paired machine, follow the original request across reconnects and verify the files that come back. An optional GPU scheduler helps the same owner plan experiments on shared nodes while keeping observation, authorization, execution and reconciliation separate.
 
-[Command guide](docs/usage.md) · [Architecture](docs/architecture.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Report an issue](CONTRIBUTING.md#report-an-issue)
+[Command guide](docs/usage.md) · [Project status](docs/project-status.md) · [Architecture](docs/architecture.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Report an issue](CONTRIBUTING.md#report-an-issue)
+
+## What users can do
+
+The project keeps three paths visible so a first-time user can choose the smallest one that fits the task.
+
+| I need to… | Start here | Evidence and limits |
+| --- | --- | --- |
+| Send a task and continue the same conversation | [Messages and native IDs](docs/usage.md#messages) | Reuse the original operation ID after a disconnect. A result reported by an agent still needs independent artifact checks. |
+| Move a file and verify it arrived | [Transfer progress](docs/usage.md#track-and-resume-an-upload) | Message and file channels are separate. Resume only the original transfer after checking its manifest and sender state. |
+| Inspect or schedule a GPU task | [GPU guide](docs/gpu.md) | Observation and planning do not reserve a device. Execution requires a reviewed permit and a separately deployed node component. |
+
+The public repository contains generic source, documentation, synthetic fixtures and bounded examples. Private routes, credentials, conversations, logs, deployment records and physical paths stay in the local runtime.
 
 ## Start offline
 
@@ -15,6 +27,13 @@ python -I -B tests/run.py
 
 These commands make no network connections. Tests keep their synthetic fixtures and use private named pipes on Windows or local abstract Unix sockets on Linux.
 
+The current offline suite is the shortest reproducible project check. A successful run reports the number of tests and the platform-specific skips. GitHub Actions repeats the same command on Ubuntu and Windows with Python 3.10 and 3.12.
+
+```text
+Ran 383 tests
+OK
+```
+
 ## Check an existing pairing
 
 The operator provides a private `.local/registry.json` for the source entry point. Replace `demo` with the registered local label.
@@ -25,14 +44,7 @@ python -I -B bridge.py --target demo check
 
 `check` verifies local files and bindings. Missing configuration produces an error. A successful check says nothing about remote availability or permission to run a job.
 
-| I want to… | Start here |
-| --- | --- |
-| Send a task or continue the right conversation | [Messages and native IDs](docs/usage.md#messages) · [Find a task](docs/usage.md#find-tasks-for-the-current-chat) |
-| Tell whether a task finished | [Wait events](docs/usage.md#interpret-a-wait) · [Read results in PowerShell](docs/usage.md#read-task-results-on-windows) |
-| Resume an interrupted upload | [Transfer progress](docs/usage.md#track-and-resume-an-upload) |
-| Check a new node without starting an experiment | [Read-only inspection](docs/observation.md) · [Python environments](docs/usage.md#check-a-python-environment) |
-| Schedule a GPU experiment | [GPU guide](docs/gpu.md) · [Capacity discovery](docs/gpu-runtime.md#discover-observation-capabilities) · [Reviewed inference](docs/gpu-worker.md#run-a-registered-inference-job) |
-| Understand the design or release a client | [Scheduler design](docs/scheduler-design.md) · [Rollout and rollback](docs/release.md) |
+For a task result, continue with [wait events](docs/usage.md#interpret-a-wait) and [PowerShell readback](docs/usage.md#read-task-results-on-windows). For a new node, use [read-only inspection](docs/observation.md) before any experiment. The [scheduler design](docs/scheduler-design.md) and [rollout guide](docs/release.md) describe boundaries and proposed extensions.
 
 ## How work moves
 
@@ -62,3 +74,7 @@ Routine sampling, placement and reconciliation use deterministic code. For unfam
 3. Read the pool receipt with `gpu-status`. Only separately deployed node components can sample devices, take locks and execute work. The initiating machine needs no GPU or new listener.
 
 Ordinary messaging and transfers do not start node components. See [scheduler modules](src/agent_bridge/scheduler/) and the [release guide](docs/release.md) for component boundaries and version checks.
+
+## Current status
+
+The [project status page](docs/project-status.md) separates behavior that is reproduced by the current test and CI paths from behavior that is documented as a design proposal. In particular, routine scheduling is deterministic, while cross-host global queues, automatic reassignment and unattended multi-node execution remain outside the current client path.

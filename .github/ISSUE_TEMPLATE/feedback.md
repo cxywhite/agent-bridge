@@ -14,6 +14,9 @@ real IDs, session content and full logs. Report sensitive security issues privat
 ## Context and impact
 <!-- What were you trying to do? What blocked you? How frequently does it happen, and who is affected? -->
 
+## Scope checked
+<!-- State the repository branch or commit, issue or task history checked, and whether the search was complete. -->
+
 ## Version and entry point
 <!-- Give the actual version or commit, platform, client or role, and relevant command or module. Mark unknowns explicitly. -->
 
@@ -23,6 +26,9 @@ real IDs, session content and full logs. Report sensitive security issues privat
 
 ## Expected behavior and acceptance criteria
 <!-- Give at least one verifiable example. Include compatibility, permissions and duplicate-delivery guarantees where relevant. -->
+
+## Reproduction result
+<!-- Mark reproduced, not reproduced, blocked or unknown. Include the original operation ID when a result is uncertain. -->
 
 ## Additional information (optional)
 <!-- Mention previous attempts, alternatives, related issues and open questions. Omit this section if unused. -->
