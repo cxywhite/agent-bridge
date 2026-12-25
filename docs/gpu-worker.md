@@ -157,7 +157,7 @@ The caller waits synchronously for the group to finish. Locks remain held throug
 
 ## Short tests in an isolated batch
 
-Only authorized Windows maintainers should use [gpu-trial](../src/agent_bridge/scheduler/field.py). Specify a bound target, `--batch` and `--mode` each time. A batch name contains an eight-digit date, a hyphen and 1 to 16 lowercase letters or digits. Each container has a separate `/root/test_agent/work/bridge-phase9-<batch>`. Check both ends' task records, space, authorization and current branch first. The client verifies the container, deployment manifest, non-mounted directory and file identities.
+Only authorized Windows maintainers should use [gpu-trial](../src/agent_bridge/scheduler/field.py). Specify a bound target, `--batch` and `--mode` each time. A batch name contains an eight-digit date, a hyphen and 1 to 16 lowercase letters or digits. Each container has a separate private test directory assigned to that batch. Check both ends' task records, space, authorization and current branch first. The client verifies the container, deployment manifest, non-mounted directory and file identities.
 
 | Mode | Purpose |
 | --- | --- |
@@ -172,7 +172,7 @@ Only authorized Windows maintainers should use [gpu-trial](../src/agent_bridge/s
 | `status` | Use the original batch and package digest to check the manifest, file totals, permit consumption, exit code and per-device timelines read-only. Stop at the 4,096-file or 8 MiB limit. Missing terminal evidence requires reconciliation. |
 | `reconcile` | Query the original Gate on the actual execution target with the original operation ID and review digest. Record a missing local acknowledgement only after verifying the terminal result. No experiment starts. |
 
-All modes except `plan` and `probe` need the package digest. Operators pin the batch, package digest, deadline, per-target driver and model directory category, framework version, full weight and reference output digests, and permitted shared programs and entry revisions in the private local `.local/scheduler/phase9-<batch>/review.json`. Knowledge reads, dispatch and reconciliation require `--review-sha256`, the digest of the canonical object from `attempts.checksum`. Authorization comes from the explicit request and operator identity. Keep reviews, real receipts and site evidence private.
+All modes except `plan` and `probe` need the package digest. Operators pin the batch, package digest, deadline, per-target driver and model directory category, framework version, full weight and reference output digests, and permitted shared programs and entry revisions in the private review record assigned to the batch. Knowledge reads, dispatch and reconciliation require `--review-sha256`, the digest of the canonical object from `attempts.checksum`. Authorization comes from the explicit request and operator identity. Keep reviews, real receipts and site evidence private.
 
 ### Dispatch and recovery
 

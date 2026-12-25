@@ -7,7 +7,7 @@ python -I -B bridge.py --target east gpu-inspect --batch $batch --approve-sha256
 python -I -B bridge.py --target west gpu-inspect --batch $batch --approve-sha256 $pin --collection loop_transformer_model --model-name Ouro-1.4B --headers
 ```
 
-Omit model options for resources only. `--kv-relative` identifies an existing path under `/root/myshare` for read-only storage attribution. Use a fixed collection and a single-component model name. Link protections still apply. Unsupported paths return a check failure. Batch directories never accept arbitrary code.
+Omit model options for resources only. `--kv-relative` identifies an existing path under the approved read-only data mount for storage attribution. Use a fixed collection and a single-component model name. Link protections still apply. Unsupported paths return a check failure. Batch directories never accept arbitrary code.
 
 Use `gpu-preflight` for concurrent queries of the same approved read-only batch. Missing maintenance endpoints return `not_configured` without switching channels.
 
