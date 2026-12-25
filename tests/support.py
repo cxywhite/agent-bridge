@@ -7,7 +7,8 @@ from agent_bridge.protocol.core import new_json
 
 def fixture():
     case = Path(__file__).resolve().parent / ".artifacts" / uuid4().hex
-    case.mkdir(parents=True)
+    # A case can serve directly as a private client runtime or scheduler ledger.
+    case.mkdir(mode=0o700, parents=True)
     return case
 
 

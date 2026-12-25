@@ -107,9 +107,12 @@ class SessionTests(TestCase):
             s.open.side_effect = [False, True]
             s.stderr = b'Exceeded MaxStartups'
             s.request.return_value = (0, b'{}')
-            with patch.object(ssh.time,'sleep') as wait:
+            # Rounding this timestamp up would hide the rejection on immediate retry.
+            with patch.object(ssh.time, 'time', return_value=100.0008), \
+                    patch.object(ssh.random, 'uniform', return_value=.6), \
+                    patch.object(ssh.time, 'sleep') as wait:
                 self.assertEqual(self.call(), (b'{}','ssh_maxstartups'))
-            self.assertGreaterEqual(wait.call_args.args[0], 1)
+            wait.assert_called_once_with(1.2)
             s.request.assert_called_once()
             self.assertEqual(maintenance.observation()['attempts'], 2)
 

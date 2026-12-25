@@ -235,7 +235,8 @@ class Pool:
                     hop = 'unknown' if ready else failure_hop(session.stderr, hops)
                     elapsed = round((time.monotonic()-start)*1000)
                     stats['handshake_ms'] += elapsed
-                    self.history(dict(at=round(time.time(), 3), result=reason, hop=hop, ms=elapsed))
+                    # Rounding up can put a rejection ahead of the next retry's clock.
+                    self.history(dict(at=time.time(), result=reason, hop=hop, ms=elapsed))
                     if ready:
                         return session
                 except BaseException:
