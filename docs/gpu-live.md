@@ -1,43 +1,51 @@
-# 按需查询和使用真实 GPU Pool
+# Query and use a live GPU pool
 
-Windows 维护端使用已核验的配对访问单个 Linux 容器中的独立执行目录。现场设备清单、端点和执行记录都留在私有区。该路径不启动后台服务，不接管旧 GPU Pool v2 的队列，也不需要模型调用。仅在已登记的节点可用。
+The Windows maintenance client uses a verified pairing to reach a private execution directory in one Linux container. Device inventory, endpoints and execution records remain private. Only registered nodes support this path. It starts no background service, leaves the legacy GPU Pool v2 queue alone and uses no model calls.
 
-## 查询
+## Query
 
-以下命令使用示例节点 `east`。请替换成已核实的目标。
+Replace `east` with a verified node.
 
 ```powershell
 python -I -B bridge.py --target east gpu-pool-status
 ```
 
-每次查询只向节点请求一次实时采样，不读取用户任务详情，不建立 CUDA 上下文、签发许可、占用设备锁或创建排队任务。返回卡序号、已用与空闲显存、利用率和判断原因。一次查询只表示采样时的情况。
+Each query requests one live sample and returns device index, used and free VRAM, utilization and decision reason. It reads no user job details and creates no CUDA context, permit, device lock or queued job. Results describe the instant sampled.
 
-| 状态 | 解释 |
+| State | Meaning |
 | --- | --- |
-| `waiting_for_gpu` | 没有满足条件的卡。本次调用结束，无后台等待任务 |
-| `device_busy` | 活动进程可见或利用率超过阈值 |
-| `memory_in_use` | 即使容器看不到其他进程，应用显存仍超过空闲阈值 |
-| `approval_required` | 发现候选设备，当前请求没有对应的节点授权。无任务参数的状态查询不会授予执行权 |
-| `waiting_for_capacity` | 当前任务的 CPU 或内存容量不满足要求 |
-| `candidate` | 单卡或单个已批准任务可进入后续核验，设备仍未预留 |
+| `waiting_for_gpu` | No eligible device. The call ends without a background waiter. |
+| `device_busy` | Visible active process or utilization above the threshold |
+| `memory_in_use` | Application memory exceeds the idle threshold, even when other processes are invisible |
+| `approval_required` | Candidate found, but node approval is missing. A status query without job parameters grants no execution rights. |
+| `waiting_for_capacity` | Insufficient CPU or RAM for this job |
+| `candidate` | Device or approved job may proceed to further checks. No reservation exists. |
 
-节点检查系统采样工具摘要、设备 UUID、次编号、设备节点及总显存。解析失败、设备变更或采样不完整均停止准入。设备必须没有可见活动进程、利用率在 0 至 5% 之间、应用已用显存不超过 512 MiB，且空闲显存够用。总量、已用、驱动保留及空闲显存须相符，允许 4 MiB 显示舍入误差。已知其他用户在用的设备仍然不可分配。进程列表、显存和利用率都无法单独证明设备归属。
+The node checks the sampling tool digest, device UUID, minor number, device file and total VRAM. Parsing errors, device changes and incomplete samples block admission. Require no visible active process, 0–5% utilization, at most 512 MiB application memory and enough free VRAM. Total, used, driver-reserved and free memory must reconcile within 4 MiB of display rounding. Exclude devices known to be in use. Processes, memory and utilization each provide incomplete ownership evidence.
 
-## 受控执行路径
+## Controlled execution
 
-使用 [v2 单卡声明](gpu-planning.md)。`--pool` 从节点直接获取实时状态，仅支持一个目标、一项已登记任务。不要传入本地快照或附加目标。CPU 验收路径继续使用 [`--pilot`](gpu-execution.md)，两者互斥。普通 `gpu-plan` 仍使用本地快照。
+Use a [v2 single-GPU declaration](gpu-planning.md). `--pool` samples live capacity for one target and one registered job. Omit local snapshots and additional targets. [CPU pilot](gpu-execution.md) mode uses the mutually exclusive `--pilot` flag. Ordinary `gpu-plan` still reads local snapshots.
 
 ```text
 python -I -B bridge.py --target east gpu-plan --pool --queue job.json
 ```
 
-当前只登记 `gpu-transfer-check`。它在完成全部授权和准入后，才会在单独的子进程中按 UUID 选择一张卡，核对实际可见的卡并用 4096 字节确定性数据进行一次主机和设备间的往返校验。输入只接受 `seed` 整数参数，范围为 0 至 2147483647。版本为 `transfer-1`、`cuda-driver-1`、`synthetic-1`、`none`，依次对应代码、环境、数据、模型。要求 1 核 CPU、1024 MiB 内存预算、2048 MiB 空闲显存、10 秒运行时间。CPU 亲和性、CPU 时间和墙钟时间在子进程内限制。内存和显存预算用于准入，不是硬件资源隔离保证。
+The only registered task here is `gpu-transfer-check`. After approval and admission, a separate child selects one device by UUID, verifies visibility and checks a deterministic 4,096-byte host/device round trip.
 
-**启动条件**包括已明确的计算授权、设备空闲及归属确认、节点端对具体任务和版本的登记、本机审核摘要与有效执行许可。任何一项不满足均不能启动。不要自动创建批准记录、重发未知结果或在空闲后自行开跑。
+| Requirement | Value |
+| --- | --- |
+| Input | Integer `seed` from 0 to 2147483647 |
+| Code, environment, data, model | `transfer-1`, `cuda-driver-1`, `synthetic-1`, `none` |
+| Budget | One CPU core, 1,024 MiB RAM, 2,048 MiB free VRAM and 10 seconds runtime |
 
-- 节点维护者按单项授权排他登记 `approvals/<operation_id>.json`，只允许当前维护用户访问。字段为 `operation_id`、`target`、`task_sha256`、`release_sha256` 和 `expires_at`。两个摘要分别对应完整任务对象与节点清单对象经 `execution.checksum` 规范编码的结果。截止时间不得晚于任务授权期限。业务消息和待执行任务均无权生成授权。
-- 只有计划为 `planned` 且已经核对授权时，才能按原编号和审核摘要执行 `gpu-permit --pool` 与 `gpu-execute --pool`。两步使用同一份 `--queue`、`--operation-id`、`--approve-sha256`。重新检查不得延长声明的有效期。Windows 现场入口采用私有 `gpu-live` 账本，与 CPU 试点和旧委托分别存放。
-- [节点处理器](../src/agent_bridge/scheduler/live.py)在执行前重新检查授权，复用[节点监督器](../src/agent_bridge/scheduler/execution.py)和 [Pool](../src/agent_bridge/scheduler/pool.py) 的设备锁、锁后复查及回执恢复机制。子进程启动前再次复核容量、设备和驱动。锁只协调本方共用同一锁目录的任务，不能抢占其他用户或排除外部调度竞争。
-- 已产生执行意图的任务只能按原编号 `gpu-execution-status --pool --operation-id OP_UUID` 对账。未收到可靠退出证据时保持未知。此前保留的 CPU 试点记录需使用原来的 `--pilot` 域。
+The child limits CPU affinity, CPU time and wall time. RAM and VRAM budgets guide admission without providing hardware isolation.
 
-[控制面测试](../tests/test_live.py)采用合成状态和内存模拟的驱动接口。忙卡状态验收只覆盖实时采样、设备对应关系、禁止启动和不落执行记录。实际 CUDA 读写、端到端 GPU 执行、显卡锁的现场释放以及应用模型任务须分别验收。
+**Before starting**, require explicit compute authorization, confirmed idle status and ownership, node registration of the task and version, a local review digest and a valid permit. Never generate approvals automatically, resubmit an uncertain request or start merely because a device became idle.
+
+1. A node maintainer exclusively registers `approvals/<operation_id>.json` for one approval with access limited to the maintenance user. Include `operation_id`, `target`, `task_sha256`, `release_sha256` and `expires_at`. Calculate both digests with `execution.checksum` over the complete job and node manifest respectively. Expiry cannot exceed task authorization. Messages and queued jobs cannot generate approvals.
+2. Only for a reviewed `planned` result, run `gpu-permit --pool` and `gpu-execute --pool` with the same `--queue`, `--operation-id` and `--approve-sha256`. Rechecks cannot extend validity. Windows uses the private `gpu-live` ledger, separate from CPU pilot and legacy delegation.
+3. The [node handler](../src/agent_bridge/scheduler/live.py) rechecks authorization and reuses [supervisor](../src/agent_bridge/scheduler/execution.py) and [pool](../src/agent_bridge/scheduler/pool.py) locks, post-lock checks and receipt recovery. Recheck capacity, device and driver before the child starts. Only owner jobs sharing a lock directory cooperate. External schedulers remain independent.
+4. After intent, use only `gpu-execution-status --pool --operation-id OP_UUID`. Preserve unknown state until reliable exit evidence arrives. Use the original `--pilot` domain for historical CPU records.
+
+[Control tests](../tests/test_live.py) use synthetic state and an in-memory driver interface. Busy-device acceptance covers sampling, mapping, launch refusal and absence of execution records. Verify CUDA I/O, end-to-end execution, live lock release and application models separately.

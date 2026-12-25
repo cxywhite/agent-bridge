@@ -1,88 +1,90 @@
-# 资源观测与检查结果
+# Resource observations and check results
 
-Windows 统一入口提供 gpu-inspect，在已部署并核验的独立批次内读取 GPU、容器资源及模型元数据。用原批次和摘要调用，命令会核对固定容器身份、部署文件和本次随机标识。请求不签发执行许可或预留设备。
-
-```powershell
-python -I -B bridge.py --target 152 gpu-inspect --batch $batch --approve-sha256 $pin --collection models --model-name Ouro-1.4B --headers
-python -I -B bridge.py --target 153 gpu-inspect --batch $batch --approve-sha256 $pin --collection loop_transformer_model --model-name Ouro-1.4B --headers
-```
-
-省略模型参数仅查资源。--kv-relative 可指定 /root/myshare 下已存在的相对路径，只读核验存储来源。目录类别固定，模型名限单层。链接路径继续遵守当前保护，无法支持时返回检查失败原因。日常不把批次目录当作自由代码入口。
-
-gpu-preflight 可显式选择同一个只读批次，逐节点并发查询。没有已登记的维护端点时返回 not_configured，不自动尝试别的通道。
+On Windows, `gpu-inspect` reads GPU, container and model metadata in an independently deployed and verified batch. Use the original batch and digest. The command checks the pinned container identity, deployed files and a fresh nonce. It issues no permit and reserves no device.
 
 ```powershell
-python -I -B bridge.py --target 152 gpu-preflight --also-target 153 --observe --inspection-batch $batch --inspection-sha256 $pin
+python -I -B bridge.py --target east gpu-inspect --batch $batch --approve-sha256 $pin --collection models --model-name Ouro-1.4B --headers
+python -I -B bridge.py --target west gpu-inspect --batch $batch --approve-sha256 $pin --collection loop_transformer_model --model-name Ouro-1.4B --headers
 ```
 
-这类单次采样只提供资源事实，候选组数量仍为 null。实际多卡准入继续走已授权执行器的整组复查。gpu-inspect 的 sample_age_upper_ms 从客户端发起本次查询起算，fresh_for_decision 超过五秒即为 false。gpu-preflight 汇总时还会计入等待其他节点的时间。sampled_clock=node 和 valid_clock=client 明确采样与有效期所属的时钟，不能直接比较两台机器的绝对时间。连接关闭、超时和明确的保护拒绝保留受控原因码，未知错误不转发原始异常文本。
+Omit model options for resources only. `--kv-relative` identifies an existing path under `/root/myshare` for read-only storage attribution. Use a fixed collection and a single-component model name. Link protections still apply. Unsupported paths return a check failure. Batch directories never accept arbitrary code.
 
-### 新节点先接入只读观测
+Use `gpu-preflight` for concurrent queries of the same approved read-only batch. Missing maintenance endpoints return `not_configured` without switching channels.
 
-维护端可为一个已配对目标单独登记 `inspection_only` 端点，绑定固定容器、独立观测目录、源码清单、批次与摘要。部署目录仅含检查模块及依赖，按需调用，不启动常驻进程。日常查询先离线核对目标，获得观测授权后再加 `--observe`。
+```powershell
+python -I -B bridge.py --target east gpu-preflight --also-target west --observe --inspection-batch $batch --inspection-sha256 $pin
+```
+
+One observation supplies facts only. Candidate counts remain null. An authorized executor must recheck an entire multi-GPU group. `sample_age_upper_ms` uses the local query start, or a verified timestamp just before sending the request on a managed connection. `fresh_for_decision` becomes false at five seconds. Aggregation also counts time waiting for other nodes. `sampled_clock=node` and `valid_clock=client` identify distinct time domains. Do not compare absolute values across machines. Known disconnects, timeouts and explicit denials have bounded reason codes. Unknown failures omit raw exception text.
+
+## Onboard a node for observation only
+
+A maintainer may register an `inspection_only` endpoint for a paired target, binding container, private observation directory, source manifest, batch and digest. Deploy only inspection modules and dependencies. They run on demand without a daemon. Check locally first. Use `--observe` only with approval.
 
 ```powershell
 python -I -B bridge.py --target demo gpu-preflight
 python -I -B bridge.py --target demo gpu-preflight --observe
 ```
 
-离线结果为 `reason=inspection_only_endpoint` 和 `query=gpu-inspect` 时，在线查询自动使用该节点已登记的只读批次。显式提供的批次、摘要必须与登记一致。多个目标有不同批次时不要把某个节点的摘要套用到整组。查询模型仍用上方显式指定批次和摘要的 `gpu-inspect`，只读核验登记的挂载。
+When offline results show `reason=inspection_only_endpoint` and `query=gpu-inspect`, online queries use the registered read-only batch automatically. Explicit batch and digest must match registration. Never apply one node's digest across differently provisioned targets. Model inspection still requires explicit `gpu-inspect` arguments and verified read-only mounts.
 
-检查 `gpu.state`、`gpu.reason`、`resources.admission.state` 和时效。只读端点还返回 `gpu.device_view`，分别列出控制设备和编号 0 至 31 内可见的字符设备数量。只查文件类型，无法核实时为 null。设备文件存在不能证明驱动可通信，`driver_unavailable` 也不能单独证明宿主驱动损坏。即使驱动可用、预算已核实，`candidates` 和 `group_available` 仍为 null，`can_submit` 为 false。只读端点拒绝试验、权重准备、执行和快照替代。启用模型执行需另行验收模型兼容性、资源预算、整组复查及许可对账。
+Read `gpu.state`, `gpu.reason`, `resources.admission.state` and freshness. `gpu.device_view` reports control-device visibility and a count of visible character devices numbered 0–31. Only file types are checked. Unknowns remain null. Device files alone cannot prove driver access. `driver_unavailable` alone cannot prove a broken host driver.
 
-| 结果 | 应用范围 |
+Even with driver access and a verified budget, `candidates` and `group_available` remain null and `can_submit` false. These endpoints reject trials, weight preparation, execution and snapshot substitution. Model compatibility, budget, group rechecks and permit reconciliation need separate execution acceptance.
+
+| Result | Scope |
 | --- | --- |
-| gpu | 固定 nvidia-smi 查询，五秒时限、stdout 和 stderr 各 64 KiB 上限。明确返回驱动失败、权限阻止、超时或不可核验。设备标识脱敏，不输出其他用户进程信息 |
-| resources.memory | 实际进程 cgroup 与可见祖先的余量。有限、可见范围无限、未知分开报告。系统可见内存另列，不能冒充容器额度 |
-| resources.cpu | affinity 与 quota 分列，不把逻辑 CPU 总数当作可用核数 |
-| model.checks | 目录、配置、索引、非空分片、文件头布局分别判断。权重内容与实际加载始终单列 |
-| storage | 模型、KV 和结果目录分别给出文件系统、共享来源脱敏标识。ext4 不证明 SSD，来源相同不证明内容相同 |
-| progress | 固定探针实际阶段与已检查数。有界事件可能合并，latest 保留最后事实 |
+| `gpu` | Fixed `nvidia-smi` query, five seconds, 64 KiB each for stdout and stderr. Distinguish driver failure, denial, timeout and unverifiable state. Redact device identifiers and omit other users' processes. |
+| `resources.memory` | Process cgroup and visible ancestor headroom. Separate finite, visibly unlimited and unknown bounds. Report visible system RAM independently. |
+| `resources.cpu` | Affinity and quota separately. Logical CPU count alone is insufficient. |
+| `model.checks` | Directory, configuration, index, nonempty shards and header layout. Weight content and loading are separate checks. |
+| `storage` | Filesystem and redacted source ID for model, KV and results paths separately. ext4 cannot prove SSD storage. Equal sources cannot establish equal contents. |
+| `progress` | Actual probe stages and counts. Bounded events may coalesce. `latest` retains the last fact. |
 
-模型读取累计上限 8 MiB，单个权重头最多 1 MiB，分片最多 512 个。只读取配置、索引和请求的文件头，不导入模型代码或读取完整权重。预算耗尽返回 partial，已完成检查保留。未知格式、权限拒绝和文件缺失分别表达。
+Limit model reads to 8 MiB overall, 1 MiB per header and 512 shards. Read configuration, index and requested headers only. Never import model code or read all weights during inventory. Return `partial` at budget exhaustion and retain completed checks. Distinguish unsupported format, access denial and missing files.
 
-节点内 `inventory.Loader` 绑定准备记录、目录、节点、容器、挂载及版本。加载前复读配置和索引，核对清单中的分片属性。分片逐个打开，读前、读后检查文件描述符和原路径的设备、文件号、大小与修改时间。Linux 还检查变更时间。Windows 的路径与句柄可能返回含义不同的 ctime，因此不比较该字段。缓存进入启动流程时再次检查元数据。复核失败会释放缓存并在消费许可前返回 `not_started`。
+`inventory.Loader` binds preparation evidence to directory, node, container, mount and version. Before loading, reread configuration and index and compare shard attributes. Open one shard at a time. Compare descriptor and path device, inode, size and modification time before and after reading. Linux also compares change time. Windows path and handle ctime can have different meanings. Recheck metadata at startup. A mismatch releases cached data and returns `not_started` before permit consumption.
 
-`gpu-inspect` 的 `model.loader` 只验证打开与复核，读取量计入上述预算。登记的 Ouro 处理器会在正常准备时边读入主存边计算完整摘要，原有张量布局检查继续有效。单独验证该步骤用 [CPU 主存准备模式](gpu-worker.md#独立批次的短时验收)。新增模型仍需登记自己的格式校验、版本和执行器。
+`model.loader` in `gpu-inspect` verifies opening and rechecking within the same budget. The registered Ouro handler computes a full digest while reading into RAM during normal preparation and retains layout checks. Test that step separately in [CPU preparation mode](gpu-worker.md#short-tests-in-an-isolated-batch). Each new model needs its own format validation, version and executor.
 
-### 独立的 CPU 算子验证
+## Independent CPU operator check
 
-[cpu_check](../src/agent_bridge/scheduler/cpu_check.py) 供已获准的隔离短测使用。它不注册执行端点，也不在日常 `gpu-inspect` 中导入 PyTorch。维护端先核对容器、挂载、资源、框架版本和 Qwen3.5-9B 的配置、索引、所有文件头，再用绑定的 Loader 读取四行 BF16 嵌入，共 32 KiB。复查文件身份后可以复用进程内数据。
+[cpu_check](../src/agent_bridge/scheduler/cpu_check.py) supports authorized isolated short tests. It registers no execution endpoint and keeps PyTorch out of ordinary inspection. First verify container, mount, capacity, framework version, Qwen3.5-9B configuration, index and all headers. A bound loader reads four BF16 embedding rows totaling 32 KiB. Recheck file identity before reusing in-process data.
 
-测试用 PyTorch 在 CPU 上执行嵌入查找和无权重 RMS 归一化，独立标量计算核对 16,384 个结果。通过仅代表这些行可读取、这些 CPU 算子在指定版本下符合参考结果。整份权重、完整架构、GPU 推理及 vLLM 兼容性需要单独验证。动态库占用的虚拟地址空间与实际驻留内存分别记录，不能根据映射大小推算主存余量。
+PyTorch performs CPU embedding lookup and unweighted RMS normalization. A separate scalar implementation checks all 16,384 values. Success establishes readability and operator agreement for those rows and that version only. Verify full weights, architecture, GPU inference and vLLM compatibility independently. Distinguish virtual library mappings from resident memory when estimating headroom.
 
-### 容器内存准入
+## Container memory admission
 
-读 `resources.admission`。维护入口在同一条已认证的连接内核对容器完整身份、实际内存控制器、可见祖先和 Docker 限额。容器内的 `unlimited_visible` 只描述当前视图。维护端必须核对宿主视图下的完整层级，容器内再结合 CPU 配额、亲和性、最新系统余量和可见 cgroup 复查。任务正文和 Agent 报告不能提供预算。
+Read `resources.admission`. The maintenance path verifies full container identity, active memory controller, ancestors and Docker limit on one authenticated connection. Container `unlimited_visible` describes the visible hierarchy only. Verify the full host hierarchy, then recheck CPU quota, affinity, current system headroom and visible cgroups inside the container. Task text and agent reports cannot set budgets.
 
-当前短任务最多按单核、4 GiB 准入。取 8 GiB、系统可用内存一半、各层硬限制和节流线剩余额度中的最小值，要求至少覆盖任务申报值的两倍。任一有限约束使宿主证据最多有效 5 秒，完整层级无限时最多 60 秒。实际选节点仍按 5 秒采样窗口判断，过期、身份不符或数据不足时停止该次准入。预算只用于决定能否尝试，无法保证后续物理容量。`cpu_trial` 和 `ouro` 只表示该类任务的主存及 CPU 检查，不能据此推断 GPU 空闲、任务获批或资源已经预留。
+Current short tasks request at most one core and 4 GiB. Take the minimum of 8 GiB, half of available system RAM, and remaining hard-limit and throttling headroom at every level. Require at least twice the declared memory. Host evidence lasts at most five seconds with any finite constraint or 60 seconds with a fully unlimited hierarchy. Node selection still uses a five-second window. Stop on expiry, mismatched identity or insufficient evidence. Budgets establish eligibility only. `cpu_trial` and `ouro` indicate RAM and CPU checks without implying GPU availability, task approval or reservation.
 
-### 旧配对上的逐项检查与进度
+## Checks and progress on legacy pairings
 
-已登记观察器的 Windows 配对可在新文本委托或续接时显式使用 `--checks`。标识以逗号分隔，最多 32 项。保持原来的会话、身份、外层请求、用量统计和产物通道。每个操作在本机私有目录仅新建一份标识与配对摘要记录。使用现有编号查询无需重新指定检查项。
+Windows pairings with registered observers can request `--checks` on a new text task or follow-up. Supply up to 32 comma-separated identifiers. Preserve the original conversation, identity, envelope, accounting and artifact channel. Each operation gets a single private local record of IDs and pairing digest. Queries reuse the original ID without repeating check names.
 
 ```powershell
-# 提交前先查询本聊天的任务历史。仅在已获准的新委托上分配新编号。
+# Check this chat's history first. Allocate a new ID only for an authorized new instruction.
 python -I -B $bridge --target $node tasks --context $env:CODEX_THREAD_ID --project $project --task $task
 python -I -B $bridge --target $node ask --project $project --task $task --operation-id $op --checks config,shard --text $objective
 python -I -B $bridge --target $node wait --operation-id $op --timeout 3 --observe-progress
 python -I -B $bridge --target $node wait --operation-id $op --timeout 3 --observe-progress --after-seq $previousSeq
 ```
 
-* 先看 `status`、`task_result.state`，再读 `check_result.state`、`check_result.incomplete` 和 `task_result.checks`。兼容模式用 `outcome_1_summary` 标明来源，保留原摘要，另给出 `check_summary`。缺项、重复或格式不合约会得到 `unclassified`。检查内容仍是 Agent 自报，未独立验证，时间未知时返回 null。
-* `--observe-progress` 在这次等待返回后单次读取原操作的接收标记。短等待可看到 `process_started`、`session_opened`、`process_finished`、`reply_recorded` 及节点时间。连接状态来自本机 broker，`event_advanced` 只与调用者提供的原操作上次序号比较。没有心跳或逐项计数的证据时留空。读取失败保留原终态和原因码。额外查询耗时不计入原等待时限。
-* 这条兼容通道没有改变原接收器的能力声明。`--task-file` 要求的原生版本仍按实际协商处理。没有启用回调的旧服务不会主动推送进度。
+- Read `status` and `task_result.state` first. Then check `check_result.state`, `check_result.incomplete` and `task_result.checks`. Compatibility mode marks `outcome_1_summary`, preserves the original summary and adds `check_summary`. Missing, repeated or malformed items yield `unclassified`. Agent reports remain unverified. Missing timestamps stay null.
+- `--observe-progress` reads receiver markers once after the wait returns. Short waits can reveal `process_started`, `session_opened`, `process_finished` and `reply_recorded` with node times. Local broker state describes connectivity. For marker comparisons, `event_advanced` uses the caller's previous sequence for that operation. Missing heartbeat or item-count evidence stays empty. Failure preserves terminal state and a reason code. The extra query falls outside the wait timeout.
+- The compatibility path leaves receiver capabilities unchanged. Native `--task-file` requests still require version negotiation. Legacy services without callbacks cannot push live progress.
 
-### 接入异常
+## Connection failures
 
-固定维护入口把容器身份校验与执行放进同一条 SSH 连接。明确的 `ssh_maxstartups` 表示握手前并发限制。只读请求在两秒内遇到明确的握手关闭、跳板转发失败或并发拒绝且没有收到结果时，退避一次再查。并发拒绝的退避为 1.1 至 1.8 秒。身份错误不重试。写入和启动不重发，结果未知时按原编号对账。不会保存 SSH 调试原文。
+The fixed maintenance entry checks identity and executes within one SSH connection. `ssh_maxstartups` indicates pre-authentication concurrency limiting. On the original channel, an explicit early handshake closure, forwarding failure or concurrency rejection within two seconds without a response permits one read-only reconnect. For MaxStartups the original delay is 1.1–1.8 seconds. [Managed connections](usage.md#windows-maintenance-connections) coordinate handshakes and apply adaptive backoff before sending. Never retry identity failures or replay writes and launches. Reconcile unknown outcomes by original ID. Raw SSH debug output is discarded.
 
-### 原生协议与版本切换
+## Native protocol and rollout
 
-结构化业务结果保持 windows-worker-envelope/2 外层，通过 response_formats 协商 structured-outcome/2。支持者才能请求原生 checks。旧接收器及未声明能力的节点继续 /1。Agent 提供的检查均标为 agent_reported、verified=false，校验程序按具体实验需求和新鲜度决定是否就绪。不得修改已投递操作的格式或换号补发。
+Keep the `windows-worker-envelope/2` envelope and negotiate `structured-outcome/2` through `response_formats`. Request native checks only when advertised. Older or undeclared receivers stay on /1. Agent-provided checks carry `agent_reported` and `verified=false`. A validator determines readiness from workload requirements and freshness. Keep the format and ID of submitted operations.
 
-[配对接收器候选](../src/agent_bridge/protocol/paired_receiver.py)由已有引擎和受信标记读取器构造。旧格式继续走原处理器。新格式沿用原运行器、输入校验、用量回执和事件类型，用查询返回阶段信息，避免旧版将进度写进任务状态。独立测试使用隔离账本，不接管活动服务。实际切换须满足[逐路线切换条件](release.md#按方向逐条切换)，并且 Windows 适配器也能发出新契约。
+The [paired receiver candidate](../src/agent_bridge/protocol/paired_receiver.py) combines the existing engine with a trusted marker reader. Legacy requests retain their handler. New requests reuse the runner, input checks, usage receipts and event types. Progress is queried separately to protect older state readers. Isolated tests use separate ledgers. Live rollout requires [per-direction checks](release.md#switch-one-direction-at-a-time) and a Windows adapter able to send the new contract.
 
-协议实现已支持独立进度事件和带回调的执行器，心跳与业务进度分别显示。每操作最多 64 条进度，每秒最多一条，在事件序号分配前合并。达到上限后保留终态。旧 DSH 接收服务若未启用回调，wait 仍可能显示 progress=unknown。源代码支持、独立批次测试通过和常驻服务已切换需要分别核验。
+The protocol supports separate progress events and callbacks. Distinguish heartbeat from business progress. Limit each operation to 64 progress events and at most one per second. Coalesce before assigning event sequences. Preserve the terminal event even at capacity. Legacy DSH receivers without callbacks can still yield `progress=unknown`. Check source support, isolated acceptance and live activation separately.
 
-所有命令只在本轮对应授权范围内使用。原编号对账和 gpu-completion 保持现有语义。部署与回归记录留本机私有验收区，避免将实时设备信息和模型目录纳入公开报告。
+Use only currently authorized commands. Original-ID reconciliation and `gpu-completion` retain their semantics. Keep deployment and regression evidence private. Omit live device data and model directories from public reports.

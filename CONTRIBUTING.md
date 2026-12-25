@@ -1,50 +1,48 @@
-# 开发与验证
+# Contributing to Agent Bridge
 
-## 提交 Issue
+## Report an issue
 
-用户和 Agent 共用[统一反馈模板](.github/ISSUE_TEMPLATE/feedback.md)。先在 [Issues](https://github.com/cxywhite/agent-bridge/issues) 搜索相同现象和错误码。有相同问题时优先在原帖补充新证据。每条新 Issue 聚焦一个问题。
+People and agents use the same [feedback template](.github/ISSUE_TEMPLATE/feedback.md). Search [existing issues](https://github.com/cxywhite/agent-bridge/issues) for the symptom and error code. Add evidence to an existing report when possible and keep each new issue focused on one problem.
 
-- **网页提交**　在 GitHub 的 New issue 页面选择“问题反馈与改进建议”。如果当前默认分支还没有该模板，可从上方链接复制正文。
-- **Agent、CLI 或 API 提交**　读取同一文件，从第一个 `##` 标题开始填写正文，省略文件头和 HTML 注释。标题使用 `[类型][模块] 一句话描述`。Agent 未获发布授权时只生成草稿。
-- **提交前检查**　对照[安全边界](SECURITY.md)检查标题、正文和附件。仅保留最小脱敏示例，明确区分实际使用的版本、查阅的代码版本和未经验证的推测。结果不明时按原编号核对，避免为复现问题重复投递。
+- **GitHub website.** Choose **Bug report or improvement** on the New issue page. If the default branch lacks the template, copy its body from the link above.
+- **Agent, CLI or API.** Start at the first `##` heading. Omit the front matter and HTML comments. Use `[Type][Component] One-line description` for the title. An agent without permission to publish should prepare a draft only.
+- **Before submitting**, check the title, body and attachments against the [security boundaries](SECURITY.md). Provide a minimal redacted example. Identify the version you ran, the code you inspected and any hypotheses separately. Reconcile uncertain results by original ID without resubmitting work.
 
-例如，下面是一条根据模拟事件整理的反馈。
+This sample report uses synthetic events.
 
-> **[改进][消息等待] wait 到期后无法判断是否收到新事件**
+> **[Improvement][Wait] Show whether a new event arrived before timeout**
 >
-> **场景与影响**　调用方等待耗时任务，无法判断本次等待是否耗尽。
+> **Context and impact.** A caller waiting for a long task cannot tell if the current wait expired.
 >
-> **版本与入口**　Windows 兼容客户端，版本未知，使用 `wait --timeout 45`。
+> **Version and entry point.** Windows compatibility client, version unknown, `wait --timeout 45`.
 >
-> **实际表现与依据**　隔离回放中，连续两次等待都返回 `running`、`seq=8`，退出码均为 0。仅凭这些字段无法判断任务是否仍在推进。
+> **Observations and evidence.** In an isolated replay, two waits returned `running`, `seq=8` and exit code 0. Those fields alone cannot establish progress.
 >
-> **期望行为与验收**　等待到期时返回 `wait.timed_out=true`，保留原状态和序号。再次等待不会提交新任务。
+> **Expected behavior and acceptance criteria.** Return `wait.timed_out=true` when the wait expires. Preserve the original state and sequence. A second wait must never submit another task.
 
-### Agent 如何查重
+### How agents check for duplicates
 
-1. **先读本地模板。** 起草、核对格式和脱敏都可离线完成。需要确认已有反馈时，再查询 GitHub。
-2. **按工具能力查询。** DSH 已注册只读工具 `github_api` 时，传入 `{"path":"/repos/cxywhite/agent-bridge/issues?state=all&per_page=30&page=1"}`。其他客户端可用已授权的 GitHub 连接器或官方 REST API。普通网页走网页工具，禁止向网页、查询参数或其他节点传递 GitHub 凭据。
-3. **先筛选，再读详情。** 排除带 `pull_request` 字段的条目，按标题、状态和错误码筛选。只对候选项按需读取正文和评论，例如 `/repos/cxywhite/agent-bridge/issues/3/comments`。列表可能分页，响应被截断时缩小每页数量并重新核对页码。查询路径可能被记录，避免放入私有信息。
-4. **标明查询范围。** 遇到超时、认证失败、限流、404 或未读完的分页，注明“查重未完成”和已查范围，保留草稿。Git 能读取分支不能证明 API 能读取 Issue。发布或评论需要明确授权和具备写入能力的入口。
+1. Read the local template. Draft, format and redact offline. Query GitHub only when you need to check prior reports.
+2. With the registered DSH read-only `github_api` tool, request `{"path":"/repos/cxywhite/agent-bridge/issues?state=all&per_page=30&page=1"}`. Other clients may use an authorized GitHub connector or the official REST API. Use a web reader for ordinary pages. Never send credentials to a web page, query parameter or another node.
+3. Exclude entries with a `pull_request` field. Filter by title, state and error code before reading relevant bodies and comments, for example `/repos/cxywhite/agent-bridge/issues/3/comments`. Follow pagination. Reduce page size and recheck page numbers if responses are truncated. Request paths may be logged, so keep them free of private information.
+4. Report the scope checked. Mark the search incomplete after a timeout, authentication failure, rate limit, 404 or incomplete pagination. Keep the draft. Git access alone does not establish Issues API access. Publishing and commenting require explicit authorization and write access.
 
-## 轻量调度器
+## Develop and test
 
-调度相关开发使用 `feature/lightweight-scheduler` 分支。开始前用 `git branch --show-current` 确认分支。节点模块放在 [scheduler](src/agent_bridge/scheduler/)，协调端保留 [gpu.py](src/agent_bridge/gpu.py) 入口。改动时同步维护[调度说明](docs/gpu.md)、测试和逐文件发布清单。只有经单独审阅和批准后才合入 `main` 或部署服务。
+Use `git branch --show-current` before working on `feature/lightweight-scheduler`. Put node components in [scheduler](src/agent_bridge/scheduler/) and retain [gpu.py](src/agent_bridge/gpu.py) as the coordinator entry point. Update the [GPU guide](docs/gpu.md), tests and per-file release allowlist together. Merging into `main` and deploying services require separate review and approval.
 
-## 离线验证
+Run `python -I -B tests/run.py` with Python 3.10 or newer. Tests use new synthetic fixtures and local IPC. Retain fixtures for inspection and keep tests offline, including SSH and model services. For protocol changes, check compatibility, target mismatches, duplicate events, original-ID resumption and receipt verification.
 
-使用 Python 3.10 及以上版本。请运行 `python -I -B tests/run.py`。测试仅使用新建的独立合成样本和本地 IPC，保留原始样本便于复查。测试不能连接真实 SSH 或模型服务。修改协议后核对兼容性、目标错配、重复事件、原编号续传与回执校验。
+Review each public file before release. The project has no specified open-source license. Confirm the owner's authorization before publishing or redistributing it.
 
-发布前逐文件核对公开清单。项目未指定开源许可证，发布或再分发前需由所有者确认授权范围。
+## Close out remote tests
 
-## 每轮远端测试收尾
+Before testing, choose a private directory outside mounts in your own container. Record version, batch, estimated writes and free space. Inventory new artifacts after every run, including failures and interruptions. **Only confirmed idle temporary samples with explicit move authorization go into private `trash` for manual review.** Never delete remote files or let releases, scripts or services clear directories automatically.
 
-开始前选定本方容器中的独立非挂载目录，记录版本、批次、预估写入量和剩余空间。测试结束、失败或中断后都要列出本轮产物。**确认闲置且已获移动授权的临时样本，应在本轮移入同容器的私有 `trash`，由用户手动处理。** 禁止删除远端文件。发布、测试脚本和后台服务都不能自动清空目录。
+1. **Classify the artifacts.** Consider only your own temporary samples and expired copies. Check that work has ended and there are no active writers or external references. Keep failure reproductions, acceptance logs, manifests, rollback entry points, permits, ledgers, locks and unfinished transfers in place. Record why each remains.
+2. **Verify boundaries.** Check the node, pinned container identity, owner, real paths and mounts. Source, destination and parents must be in the authorized private area with no nested mounts. Report and leave links, special files, mounted paths, uncertain ownership or uncertain use untouched. Check references and open handles.
+3. **Record before moving.** Preserve relative paths under `trash/<project>/<date>/<new-batch>/` on the same filesystem. Exclusively create `MANIFEST.json` with original and destination paths, counts, byte totals, hashes and algorithm. Recheck paths and state, then use an atomic move that fails if the destination exists. Never copy and delete across filesystems or replace a previous batch.
+4. **Verify the move.** Check source absence, destination contents, retained logs and rollback access. Exclusively create `VERIFIED.json` with the node, manifest SHA-256 and number of checks passed. After failure or disconnection inspect both ends and the receipt for the original batch. Restoration requires separate authorization and a vacant original destination. Stop on conflict.
+5. **Report space.** Provide counts and sizes for new, moved, retained and unresolved items, including zero counts. Moving within a disk does not free capacity. Include `trash` in the budget. If capacity is insufficient, pause large writes and report the path, free space and requirement privately for the owner to decide.
 
-1. **区分去向。** 只处理本用户生成的临时样本或过期副本。先确认任务已结束，文件没有活动写入和外部引用。仍用于重现失败的样本、验收日志、版本清单、回退入口、许可、账本、锁及未完成传输原位保留。记录每项保留原因。
-2. **核实边界。** 逐项核对节点、固定容器身份、所有者、真实路径和挂载表。源、目标和父路径都在获准的容器私有区，目录树内无子挂载。检查路径引用和打开状态。遇到符号链接、硬链接、特殊文件、挂载、归属不清或无法确认闲置时，原位保留并报告。
-3. **登记后移动。** 在同一文件系统的 `trash/<项目>/<日期>/<新批次>/` 下保留原相对路径。先排他新建 `MANIFEST.json`，逐项记录原路径、目标路径、文件数、字节数、校验摘要及算法。移动前复核路径和状态，使用目标已存在即失败的原子移动。禁止跨盘复制后删除或覆盖旧批次。
-4. **核对回执。** 确认原路径空缺、新路径内容与清单一致，复查留存日志和回退入口。全部通过后排他新建 `VERIFIED.json`，记录节点、清单 SHA-256 和通过项数。失败或断线后先查原批次两端和回执，不能直接重做。恢复需另获授权，按原清单检查原位置仍空缺且边界未变，冲突时停止。
-5. **报告占用。** 分别列出新增、移入、原位保留和待核实的数量与大小。即使没有候选也要记录。移动到同一磁盘不会释放空间，预算仍须计入 `trash`。空间不足时停止新增大写入，报告路径、余量和需求，交由用户决定。
-
-清单、回执和实际路径只留在私有区。权限差异按[共享节点的权限边界](docs/architecture.md#共享节点的权限边界)处理。
+Keep manifests, receipts and real paths private. See [permissions on shared nodes](docs/architecture.md#permissions-on-shared-nodes).

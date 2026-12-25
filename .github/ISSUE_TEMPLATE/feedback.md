@@ -1,28 +1,28 @@
 ---
-name: "问题反馈与改进建议"
-about: "供用户和 Agent 报告缺陷、提出功能建议或反馈文档与使用体验问题。"
-title: "[类型][模块] "
+name: "Bug report or improvement"
+about: "Report a defect, suggest a feature, or describe a problem with documentation or usability."
+title: "[Type][Component] "
 ---
 
 <!--
-标题示例：[改进][消息等待] wait 到期后无法判断是否收到新事件
-类型可选缺陷、改进、文档或疑问。先搜索已有 Issue，每条只写一个问题。
-请用 demo、node-a、op-1 等代号。不要粘贴凭据、地址、私有路径、真实编号、会话或完整日志。
-涉及敏感安全问题时停止公开提交，私下联系维护者。
+Example title: [Improvement][Wait] Show whether a new event arrived before timeout
+Choose Bug, Improvement, Docs, or Question. Search existing issues first. Use one issue per topic.
+Use placeholders such as demo, node-a and op-1. Omit credentials, addresses, private paths,
+real IDs, session content and full logs. Report sensitive security issues privately.
 -->
 
-## 场景与影响
-<!-- 想完成什么？遇到什么阻碍？影响范围或出现频率如何？ -->
+## Context and impact
+<!-- What were you trying to do? What blocked you? How frequently does it happen, and who is affected? -->
 
-## 版本与入口
-<!-- 写明实际使用的版本或提交、平台、客户端或角色，以及相关命令或模块。未知项写“未知”。 -->
+## Version and entry point
+<!-- Give the actual version or commit, platform, client or role, and relevant command or module. Mark unknowns explicitly. -->
 
-## 实际表现与依据
-<!-- 给出最小复现步骤或使用场景。注明依据是实测、代码阅读还是转述。推测单独标注。 -->
-<!-- 可附脱敏错误码、关键返回字段或公开源码链接。结果不明时勿为复现而重发任务。 -->
+## Observations and evidence
+<!-- Give minimal steps or a concrete scenario. Separate direct observations, source review, secondhand reports and hypotheses. -->
+<!-- Include redacted error codes, key response fields or public source links. Never resubmit an uncertain task to reproduce it. -->
 
-## 期望行为与验收
-<!-- 描述期望结果和至少一个可核验的例子。涉及兼容、权限或重复投递时，说明哪些行为应保持不变。 -->
+## Expected behavior and acceptance criteria
+<!-- Give at least one verifiable example. Include compatibility, permissions and duplicate-delivery guarantees where relevant. -->
 
-## 补充信息（可选）
-<!-- 可写已尝试的方法、替代方案、相关 Issue 和未验证项。无内容可省略本节。 -->
+## Additional information (optional)
+<!-- Mention previous attempts, alternatives, related issues and open questions. Omit this section if unused. -->

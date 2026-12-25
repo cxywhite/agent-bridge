@@ -1,58 +1,52 @@
-# Agent Bridge 轻量调度器技术调研与架构设计
+# Lightweight scheduling for shared research machines
 
-[项目架构](architecture.md) · [当前 GPU 调度命令](gpu.md) · [开发约定](../CONTRIBUTING.md)
+[Architecture](architecture.md) · [Current GPU commands](gpu.md) · [Contributing](../CONTRIBUTING.md)
 
-> **阅读范围**　本报告保留 `feature/lightweight-scheduler` 分支在 `03dbdea` 时的技术调研和设计建议。文中的节点、容量、模型、时长和收益均为示例。YAML 用于说明拟议的接口，当前 CLI 读取的 JSON 格式见[调度指南](gpu.md)。全局队列、自动改派、预测调度和多卡成组启动尚未实现。
+> **Scope of this study.** This document preserves the research and proposals from `feature/lightweight-scheduler` at [`03dbdea`](https://github.com/cxywhite/agent-bridge/tree/03dbdeae042e5c771ac6cffff5cd754c9ccf6a91). Node names, capacities, models, durations and savings are illustrative. The YAML sketches proposed interfaces. The [GPU guide](gpu.md) describes the JSON that the CLI accepts. At the time of the study, a global queue, automatic reassignment, predictive scheduling and multi-GPU group launches were proposals. See the [current implementation](architecture.md#current-implementation) and [bounded inference jobs](gpu-worker.md#run-a-registered-inference-job) for subsequent work.
 
-**最值得深入借鉴的是 HTCondor。** 它的设计目标与我们使用多台共享服务器、利用空闲计算资源、长期运行批量实验的需求非常接近。再结合 Slurm、Kubernetes、Ray 和 Dask 的设计，可以进一步完善分层调度架构。
+**HTCondor offers the closest architectural fit.** Its approach to running batches on spare capacity across shared machines matches this project's needs. Slurm, Dask, Kubernetes and Ray offer complementary techniques for queueing, moving work, separating policies and matching groups of GPUs.
 
-## 一、首先明确我们的实际使用场景
+## 1. Operating conditions
 
-我们的调度器有一些区别于传统集群管理系统的需求。
+Agent Bridge aims to help an individual or a small team schedule research jobs on heterogeneous shared machines with little administrative overhead.
 
-| 使用场景 | 我们的需求 |
-|---|---|
-| 资源归属 | 多用户共享服务器，只管理自己的任务 |
-| 部署权限 | 普通用户即可部署，不依赖宿主机管理员 |
-| 运行环境 | 不同节点的 Docker 容器、Linux、Windows |
-| 资源变化 | 其他用户随时可能启动或结束 GPU 任务 |
-| 任务类型 | 科研实验、模型推理、参数搜索、基准测试 |
-| 数据分布 | 本地磁盘、共享 NAS、不同节点的独立数据 |
-| 提交入口 | 用户通过任意节点上的 Agent 提交任务 |
-| 无人值守 | Agent 会话结束后实验可以继续运行 |
-| 通信成本 | 日常调度不消耗模型 Token |
-| 轻量化 | 尽量使用已有环境和通信基础设施 |
-| 实验可信度 | 保证实验环境、数据版本和测量条件可追溯 |
+| Concern | Requirement |
+| --- | --- |
+| Ownership | Manage only the owner's tasks on multi-user servers. |
+| Deployment | Work with ordinary user privileges and no host administrator dependency. |
+| Platforms | Support different Docker containers, Linux nodes and Windows clients. |
+| Changing capacity | Expect other users to start or finish GPU jobs at any time. |
+| Workloads | Run experiments, inference, parameter searches and benchmarks. |
+| Data | Account for local disks, shared NAS and node-specific datasets. |
+| Submission | Let a user submit through an agent on any participating node. |
+| Unattended work | Allow approved jobs to outlive an agent session. |
+| Token use | Spend no model tokens on routine scheduling. |
+| Footprint | Reuse existing environments and communication channels. |
+| Reproducibility | Trace environment, data versions and measurement conditions. |
 
-我们的目标是为个人及小团队提供一个运行于共享异构计算资源之上的轻量分布式任务调度系统。
+### Design assumptions for shared nodes
 
-### 共享节点的设计前提
+One offline plan should explain why a job is waiting, whether it has been sent and which ID to check next. Sessions watching the same node should share observations. If one node is busy, disconnected or lacks write access, pause only the dependent operations that cannot safely continue.
 
-用户应当能从一份计划看出任务为什么等待、是否已经发送、接下来该查哪个编号。查看计划不需要启动服务。多个会话关注同一节点时，共用一份观察结果。某个节点忙碌、断线或没有写权限时，只暂停依赖它且无法安全继续的操作。
+[Permissions on shared nodes](architecture.md#permissions-on-shared-nodes) apply during installation, testing and ordinary use. Free memory alone confers no right to use a device. Elevated container privileges grant no control over the host, mounts or other users' resources. Jobs cannot demand dependency installation, image changes, broader directory permissions or termination of external processes to satisfy scheduling requirements. Account for new storage after every development cycle, identify temporary outputs eligible for archiving and preserve recovery evidence.
 
-[权限边界](architecture.md#共享节点的权限边界)贯穿部署、测试和日常运行。空闲显存不授予使用权，容器内的高权限也不代表可以操作宿主、挂载或其他用户的资源。任务不能要求安装依赖、变更镜像、扩大目录权限或终止外部进程来满足调度条件。每轮开发都要核算新增存储，处理可归档的临时产物并保留恢复依据。
+## 2. Lessons from existing schedulers
 
-## 二、主流技术调研与借鉴
+The fit ratings express design judgment for this setting. They do not rank product performance.
 
-下表的适配度代表对上述使用场景的设计判断，未做产品性能排名。
+| System | Relevant mechanism | Fit | Application |
+| --- | --- | --- | --- |
+| HTCondor | Resource advertisements, mutual matching, opportunistic computing | ★★★★★ | Overall architecture |
+| Slurm | Job queues, backfill, priority | ★★★★★ | Queue policies |
+| Dask | Work stealing with communication costs | ★★★★★ | Cross-node handoff |
+| Kubernetes | Scheduling framework, plugins and filters | ★★★★☆ | Software structure |
+| Ray | Placement groups and resource bundles | ★★★★☆ | Multi-GPU jobs |
 
-| 技术 | 最值得借鉴的机制 | 适配度 | 建议 |
-|---|---|---|---|
-| HTCondor | 资源声明、双向匹配、机会式计算 | ★★★★★ | 整体架构参考 |
-| Slurm | 作业队列、Backfill、优先级 | ★★★★★ | 排队调度参考 |
-| Dask | Work Stealing、通信成本感知 | ★★★★★ | 跨节点任务转移参考 |
-| Kubernetes | 调度框架、插件化、资源过滤 | ★★★★☆ | 软件架构参考 |
-| Ray | Placement Group、资源组合申请 | ★★★★☆ | 多 GPU 任务参考 |
+### HTCondor and two-sided matching
 
-### 1. HTCondor 的资源与任务双向匹配
+[HTCondor's ClassAds](https://htcondor.readthedocs.io/en/latest/overview/htcondors-power.html) let machines advertise what they can provide and jobs declare requirements and preferences. A match must satisfy both sides.
 
-[HTCondor 官方设计文档](https://htcondor.readthedocs.io/en/latest/overview/htcondors-power.html)
-
-HTCondor 的 ClassAds（Classified Advertisements）机制允许每台计算节点声明自己能够提供的资源，每个任务声明自己的资源需求和偏好，由调度器完成匹配。
-
-#### 节点资源声明
-
-以一个假设的 A 节点为例。
+#### Example node advertisement
 
 ```yaml
 node:
@@ -87,7 +81,7 @@ capabilities:
   - training
 ```
 
-#### 任务需求声明
+#### Example job declaration
 
 ```yaml
 task:
@@ -109,108 +103,81 @@ scheduling:
   allow_redistribution: true
 ```
 
-调度器自动完成资源匹配。这里有一个重要设计，区分**硬性需求与软性偏好**。
+**Filter on hard requirements first. Rank the remaining nodes by preference.** A node may also restrict the task types it accepts or reject a request above its local budget.
 
-| 属性 | 类型 | 含义 |
-|---|---|---|
-| GPU 数量 | 硬性需求 | 必须满足 |
-| GPU 显存 | 硬性需求 | 必须满足 |
-| 软件环境 | 硬性需求 | 必须满足 |
-| 数据访问权限 | 硬性需求 | 必须满足 |
-| 指定 GPU 型号 | 可配置 | 科研对比时可以强制要求 |
-| 优先使用 A 节点 | 软性偏好 | 其他获准节点也允许执行 |
-| 数据已经在本地 | 软性偏好 | 减少数据搬运 |
-| 预计完成时间短 | 软性偏好 | 提高整体效率 |
+| Attribute | Constraint | Reason |
+| --- | --- | --- |
+| GPU count | Required | The full group must be available. |
+| GPU memory | Required | Each device must have enough memory. |
+| Software environment | Required | The requested environment must be present. |
+| Data permissions | Required | The job needs authorized access. |
+| GPU model | Configurable | A controlled comparison may require the exact model. |
+| Prefer node A | Preference | Other authorized nodes remain eligible. |
+| Local data | Preference | Reduce transfers. |
+| Short expected completion time | Preference | Finish more work sooner. |
 
-同时，本地节点也应该能够声明自己的接收条件，例如只接受已经登记的任务类型，或者拒绝特定资源预算之外的任务。
+### Slurm and backfill
 
-**任务选择节点，节点也选择任务。** 这非常适合共享服务器环境。
+[Slurm backfill](https://slurm.schedmd.com/sched_config.html) can help when the head of the queue needs more GPUs than are currently available. Consider eight GPUs with three idle and the following queue.
 
-### 2. Slurm 的 Backfill 回填调度
+| Job | GPUs | Expected runtime | Priority |
+| --- | ---: | ---: | --- |
+| T1 | 4 | 120 min | High |
+| T2 | 1 | 10 min | Normal |
+| T3 | 1 | 15 min | Normal |
+| T4 | 1 | 20 min | Normal |
 
-[Slurm 官方调度文档](https://slurm.schedmd.com/sched_config.html)
-
-Slurm 的 Backfill Scheduling 特别适合解决 GPU 空闲问题。假设节点有 8 张 GPU，目前只有 3 张空闲，调度队列如下。
-
-| 任务 | 需要 GPU | 预计执行时间 | 优先级 |
-|---|---:|---:|---|
-| T1 | 4 | 120 分钟 | 高 |
-| T2 | 1 | 10 分钟 | 普通 |
-| T3 | 1 | 15 分钟 | 普通 |
-| T4 | 1 | 20 分钟 | 普通 |
-
-如果严格按照 FIFO 执行，T1 无法启动，后面的任务全部等待。
+With strict FIFO, T1 blocks the queue while waiting for a fourth GPU.
 
 ```text
-GPU 0   空闲
-GPU 1   空闲
-GPU 2   空闲
-GPU 3   其他任务
-GPU 4   其他任务
-GPU 5   其他任务
-GPU 6   其他任务
-GPU 7   其他任务
+GPU 0   Idle     GPU 4   Busy
+GPU 1   Idle     GPU 5   Busy
+GPU 2   Idle     GPU 6   Busy
+GPU 3   Busy     GPU 7   Busy
 
-T1 等待第四张 GPU
+T1 needs four GPUs at once.
 ```
 
-如果预计 30 分钟后第四张 GPU 可以释放，采用 Backfill 可以先运行 T2、T3、T4。
+If GPU 3 is expected to become free in 30 minutes, T2, T3 and T4 could run first. Each column before T1 covers five minutes.
 
 ```text
-时间       0       10       20       30 分钟
-           │        │        │        │
-GPU 0      ├── T2 ──┤                 ├── T1
-GPU 1      ├──── T3 ────┤             ├── T1
-GPU 2      ├────── T4 ───────┤        ├── T1
-GPU 3      ├───── 已有任务 ────────────┤── T1
+Minute   0     5     10    15    20    25    30
+GPU 0    | T2  | T2  |     |     |     |     | T1 ...
+GPU 1    | T3  | T3  | T3  |     |     |     | T1 ...
+GPU 2    | T4  | T4  | T4  | T4  |     |     | T1 ...
+GPU 3    | Busy| Busy| Busy| Busy| Busy| Busy| T1 ...
 ```
 
-这样在 T1 等待期间可以完成 3 个小任务，利用 45 GPU·分钟的空闲容量。
+The three shorter jobs use **45 GPU-minutes** that would otherwise be idle.
 
-#### 针对共享环境的调整
+#### Adaptation to shared machines
 
-Slurm 通常对自己管理的资源具有较强控制能力。我们无法准确知道其他用户何时结束任务，也无法保证他们不会重新占用 GPU。因此建议实现两种回填策略。
+Unlike a cluster administrator, an ordinary user cannot predict when other users will release GPUs or keep them free. Two policies address different levels of uncertainty.
 
-| 策略 | 用途 |
-|---|---|
-| 保守回填 | 对已知运行期限的本方任务，避免延迟高优先级任务 |
-| 机会式回填 | 外部资源释放时间未知时，优先安排适合的小任务 |
+| Policy | When to use it |
+| --- | --- |
+| Conservative backfill | Use known end times for the owner's jobs to avoid delaying higher-priority work. |
+| Opportunistic backfill | Admit suitable short jobs when external release times are uncertain. |
 
-同时引入等待时间加权，避免需要多张 GPU 的大任务长期无法执行。这里的预留仅影响我们自己的调度决策，不通过创建占位 CUDA 进程来占住 GPU。若外部任务提前释放第四张卡，机会式回填可能推迟 T1，评测时要单独记录这类延迟。
+Give waiting time increasing weight so large groups cannot be bypassed indefinitely by our own jobs. A reservation affects only the scheduler's own decisions. Never launch placeholder CUDA processes to hold devices. An early external release can make opportunistic backfill delay T1. Record that delay separately during evaluation.
 
-### 3. Dask 的 Work Stealing 和数据传输成本感知
+### Dask and the cost of moving work
 
-[Dask Work Stealing 官方文档](https://distributed.dask.org/en/stable/work-stealing.html)
+[Dask work stealing](https://distributed.dask.org/en/stable/work-stealing.html) accounts for compute time, communication and backlog on the original worker. Two examples show why an idle node can still be the slower choice.
 
-这是与跨节点智能调度需求最直接相关的技术。Dask 在决定是否将任务转移到其他节点时，会考虑计算成本、数据通信成本和原节点积压情况。
+| Cost in minutes | Case 1, A | Case 1, B | Case 2, A | Case 2, B |
+| --- | ---: | ---: | ---: | ---: |
+| Queue | 30 | 0 | 5 | 0 |
+| Prepare data | 0 | 1 | 0 | 30 |
+| Prepare environment | 0 | 1 | 0 | 5 |
+| Execute | 10 | 10 | 10 | 8 |
+| **Total** | **40** | **12** | **15** | **43** |
 
-#### 场景一　值得转移
+In case 1, moving to B saves an estimated 28 minutes before handoff costs. In case 2, waiting on A finishes 28 minutes earlier.
 
-| 指标 | 节点 A | 节点 B |
-|---|---:|---:|
-| 等待时间 | 30 分钟 | 0 分钟 |
-| 数据准备时间 | 0 分钟 | 1 分钟 |
-| 环境准备时间 | 0 分钟 | 1 分钟 |
-| 执行时间 | 10 分钟 | 10 分钟 |
-| **预计完成时间** | **40 分钟** | **12 分钟** |
+#### Estimated benefit
 
-转移到 B 预计能节省 28 分钟，尚未扣除任务交接开销。
-
-#### 场景二　不值得转移
-
-| 指标 | 节点 A | 节点 B |
-|---|---:|---:|
-| 等待时间 | 5 分钟 | 0 分钟 |
-| 数据准备时间 | 0 分钟 | 30 分钟 |
-| 环境准备时间 | 0 分钟 | 5 分钟 |
-| 执行时间 | 10 分钟 | 8 分钟 |
-| **预计完成时间** | **15 分钟** | **43 分钟** |
-
-应该继续在 A 等待。
-
-#### 任务转移收益模型
-
-先按各阶段串行估算任务在节点 $i$ 上的预计完成时间。
+For sequential stages, estimate completion time on node $i$ as
 
 $$
 T_i =
@@ -220,7 +187,7 @@ T_{\text{queue},i}
 + T_{\text{execution},i}
 $$
 
-将任务从 A 转移到 B 的预计收益为
+The expected gain from transferring a task from A to B is
 
 $$
 \mathrm{Gain}_{A\rightarrow B}
@@ -228,68 +195,48 @@ $$
 T_A-T_B-T_{\text{handoff}}
 $$
 
-当预计收益超过设定的安全余量，同时满足执行权限和任务状态要求时，才进行转移。安全余量用于吸收预测误差，避免任务反复在不同节点之间切换。若数据准备与排队可以重叠，估算时只计一次重叠时段。
+Transfer only when the gain exceeds a safety margin and the task state and authorizations allow it. The margin absorbs prediction errors and discourages repeated moves. If data preparation and queueing overlap, count the overlap only once.
 
-#### 原节点确认任务尚未开始执行
+#### Confirm that work has not started
 
-Dask 的任务交接机制也印证了可靠性评审提出的要求。
-
-```text
-全局调度器
-    │
-    ├── 请求 A 释放任务 T1
-    │
-    ├── A 检查任务状态
-    │      ├── 尚未开始 → 确认释放
-    │      └── 已经运行或完成 → 拒绝释放
-    │
-    └── 收到确认后才允许 B 接管
+```mermaid
+sequenceDiagram
+    participant C as Coordinator
+    participant A as Node A
+    participant B as Node B
+    C->>A: Request release of T1
+    A->>A: Check durable ownership and start state
+    alt Unstarted and safe to release
+        A->>A: Record release and invalidate old generation
+        A-->>C: Confirm release
+        C->>B: Assign T1 under a new generation
+    else Running, completed or uncertain
+        A-->>C: Refuse release or require reconciliation
+    end
 ```
 
-对于科研实验，还需要增加持久化释放记录和执行代次校验，防止节点重启后重复执行。A 的启动和释放必须竞争同一条持久化状态记录。只要启动已获准且无法证明旧许可已失效，任务就保持原归属，先对账。
+A durable release record and execution generation check prevent duplicate runs after restart. Start and release on A must contend for the same persistent state record. Once a start is authorized, keep the original ownership and reconcile until there is proof that the old permit can no longer be used.
 
-### 4. Kubernetes 的插件化调度框架
+### Kubernetes and staged scheduling policies
 
-[Kubernetes Scheduling Framework 官方文档](https://kubernetes.io/docs/concepts/scheduling-eviction/scheduling-framework/)
+The [Kubernetes Scheduling Framework](https://kubernetes.io/docs/concepts/scheduling-eviction/scheduling-framework/) separates scheduling into stages. This adaptation for Agent Bridge gives each stage an independent policy.
 
-Kubernetes 将调度过程拆分成不同阶段。建议我们的调度器也采用类似结构。
-
-```text
-              用户提交任务
-                    │
-                    ▼
-             Validate 参数验证
-                    │
-                    ▼
-             PreFilter 需求解析
-                    │
-                    ▼
-             Filter 节点过滤
-                    │
-                    ▼
-             Score 节点评分
-                    │
-                    ▼
-             Select 选择节点
-                    │
-                    ▼
-             Reserve 本地资源准备
-                    │
-                    ▼
-             Permit 执行授权
-                    │
-                    ▼
-             Bind 确认任务归属
-                    │
-                    ▼
-             Execute 执行任务
+```mermaid
+flowchart TD
+    Job["Submit a job"] --> Validate["Validate parameters"]
+    Validate --> PreFilter["PreFilter · Parse requirements"]
+    PreFilter --> Filter["Filter · Keep eligible nodes"]
+    Filter --> Score["Score · Rank eligible nodes"]
+    Score --> Select["Select · Choose a node"]
+    Select --> Reserve["Reserve · Prepare local resources"]
+    Reserve --> Permit["Permit · Check execution conditions"]
+    Permit --> Bind["Bind · Persist a single owner"]
+    Bind --> Execute["Issue the permit and execute"]
 ```
 
-这是参考 Kubernetes 后针对 Agent Bridge 调整的流程。每一个阶段都可以有独立的策略模块。图中 Permit 负责审核执行条件，Bind 持久记录唯一归属，完成后才能向节点发送可执行许可。
+The Permit stage evaluates conditions. The coordinator can send an executable permit only after Bind records unique ownership.
 
-#### Filter 插件
-
-负责筛选符合条件的节点。
+#### Filter policies
 
 ```text
 GPUCountFilter
@@ -301,9 +248,7 @@ AuthorizationFilter
 NodeHealthFilter
 ```
 
-#### Score 插件
-
-负责选择最合适的节点。
+#### Scoring policies
 
 ```text
 LeastWaitingTime
@@ -315,36 +260,25 @@ PreferredNode
 EstimatedCompletionTime
 ```
 
-#### 这样设计的好处
-
-以后研究新的智能调度策略，可以只修改评分模块。
+A researcher could change a scoring policy while keeping job protocols, observation, communication, execution safeguards and persistence stable.
 
 ```text
-基础调度框架
-    │
-    ├── FIFO
-    ├── BestFit
-    ├── LoadBalance
-    ├── DataLocality
-    ├── Predictive
-    └── 自定义研究策略
+Scheduling policies
+|-- FIFO
+|-- BestFit
+|-- LoadBalance
+|-- DataLocality
+|-- Predictive
++-- Reviewed research policy
 ```
 
-任务协议、资源观察、通信、执行保护、持久化等模块都可以保持稳定。策略插件应使用经过审核的本地内置模块，避免通过任务消息动态加载任意代码。评分只处理已经通过硬性条件检查的节点。
+Use reviewed built-in local modules. Never load arbitrary plugin code from task messages. Score only candidates that pass all mandatory checks.
 
-### 5. Ray 的多 GPU 资源组合调度
+### Ray and groups of GPUs
 
-[Ray Placement Groups 官方文档](https://docs.ray.io/en/latest/ray-core/scheduling/placement-group.html)
+[Ray placement groups](https://docs.ray.io/en/latest/ray-core/scheduling/placement-group.html) combine resource requests into a single placement decision. For example, future Presage experiments might need one GPU for a predictor, two for tensor-parallel inference, one for prefill, three for decoding, or several hosts working together.
 
-这一点对于后面的 Presage 实验尤其重要。未来有些实验可能需要以下资源。
-
-- 1 张 GPU 运行预测器。
-- 2 张 GPU 进行张量并行推理。
-- 1 张 GPU 运行 Prefill。
-- 3 张 GPU 运行 Decode。
-- 多台机器协同进行分布式实验。
-
-单张 GPU 的调度能力无法覆盖这些任务。Ray 的 Placement Group 支持将一组资源需求作为整体进行调度。
+The following proposal places one prefill and three decode GPUs on the same node.
 
 ```yaml
 placement_group:
@@ -360,112 +294,87 @@ placement_group:
       memory_gib: 60
 ```
 
-这个例子整体需要同一个节点上的四张 GPU。
+| Policy | Placement | Use |
+| --- | --- | --- |
+| `PACK` | Prefer as few nodes as possible | Reduce inter-node communication |
+| `STRICT_PACK` | Require one node | Single-machine multi-GPU and tensor parallelism |
+| `SPREAD` | Prefer different nodes | Independent parallel experiments |
+| `STRICT_SPREAD` | Put every bundle on a distinct node | Distributed experiments |
 
-#### 建议支持的放置策略
+Gang scheduling admits the four-GPU job only after all four devices qualify together. This scheduler can coordinate admission within its own domain. Atomic reservations across all users would require a common host resource manager.
 
-| 策略 | 含义 | 适用场景 |
-|---|---|---|
-| PACK | 尽量集中在少量节点 | 减少跨节点通信 |
-| STRICT_PACK | 必须在同一节点 | 单机多卡、TP |
-| SPREAD | 尽量分散到不同节点 | 并行独立实验 |
-| STRICT_SPREAD | 每个资源组必须位于不同节点 | 跨节点分布式实验 |
+## 3. Proposed architecture
 
-建议后续支持 Gang Scheduling，即成组调度。对于一个需要四张 GPU 同时工作的任务，必须确认全部资源都已满足，才允许启动任务组。
+The global coordinator and its structured scheduling protocol are design targets. The four node labels illustrate a topology.
 
-在我们的共享环境中，可以实现本调度器内部的成组准入，但无法在没有宿主统一资源管理器的情况下保证跨用户的全局原子预留。这一点需要在设计中明确。
-
-## 三、结合我们的场景形成新的整体架构
-
-综合上述技术，建议采用以下结构。图中的全局调度器和独立调度协议属于目标设计，四个节点标签仅为拓扑示例。
-
-```text
-┌──────────────────────────────────────────────────┐
-│                  Agent 接入层                     │
-│                                                  │
-│      Codex      DSH      其他 Agent      CLI      │
-└────────────────────────┬─────────────────────────┘
-                         │
-┌────────────────────────▼─────────────────────────┐
-│                  全局调度器                       │
-│                                                  │
-│    ┌────────────────┐   ┌───────────────────┐    │
-│    │ 全局任务队列    │   │ 节点资源声明       │    │
-│    │ Priority/Aging │   │ HTCondor 思路     │    │
-│    └────────────────┘   └───────────────────┘    │
-│                                                  │
-│    ┌────────────────┐   ┌───────────────────┐    │
-│    │ 策略插件框架    │   │ 智能负载均衡       │    │
-│    │ Kubernetes     │   │ Dask 思路         │    │
-│    └────────────────┘   └───────────────────┘    │
-│                                                  │
-│    ┌────────────────┐   ┌───────────────────┐    │
-│    │ 队列回填       │   │ 多卡成组调度       │    │
-│    │ Slurm 思路     │   │ Ray 思路          │    │
-│    └────────────────┘   └───────────────────┘    │
-│                                                  │
-│              持久化任务与执行账本                 │
-└────────────────────────┬─────────────────────────┘
-                         │
-                Agent Bridge
-          独立结构化调度通信协议
-                         │
-       ┌─────────┬───────┴───────┬─────────┐
-       ▼         ▼               ▼         ▼
-      152       153              A         B
-       │         │               │         │
-┌──────▼─────────▼───────────────▼─────────▼───────┐
-│              各节点本地调度器                     │
-│                                                  │
-│   Observer      GPU 资源观察                      │
-│   Registry      本地环境和数据登记                 │
-│   Admission     本地任务准入                      │
-│   GPU Pool      选卡、加锁、复查                   │
-│   Executor      隔离任务执行                      │
-│   Journal       本地任务记录                      │
-│   Reporter      状态变化上报                      │
-└──────────────────────────────────────────────────┘
+```mermaid
+flowchart TD
+    Clients["Codex, DSH, other agents and the CLI"]
+    subgraph Global["Global coordinator"]
+        Queue["Priority and aging"] --> Policy["Filters and scoring"]
+        Ads["Resource advertisements"] --> Policy
+        Policy --> Backfill["Backfill"]
+        Policy --> Balance["Cost-aware handoff"]
+        Policy --> Groups["Group placement"]
+        Backfill --> Ledger["Persistent job and execution ledger"]
+        Balance --> Ledger
+        Groups --> Ledger
+    end
+    Clients --> Queue
+    Ledger <--> Wire["Agent Bridge scheduling messages"]
+    Wire <--> East["Node A"]
+    Wire <--> West["Node B"]
+    Wire <--> North["Node C"]
+    Wire <--> South["Node D"]
 ```
 
-同一个用户的多个 Agent 会话共享调度域内的协调器。首版静态指定协调节点，协调器可以和本地调度器运行在一台机器上。计划中的调度通信只交换结构化的容量、许可和任务事件。大文件走授权数据通道，节点无需建立全互联网络。
+Each node runs its own local components.
 
-### 共享节点的资源预算与验收
+| Component | Responsibility |
+| --- | --- |
+| Observer | Sample GPU state. |
+| Registry | Record local environments and data. |
+| Admission | Check local eligibility and authorization. |
+| GPU Pool | Select devices, lock the group and recheck it. |
+| Executor | Run an isolated job. |
+| Journal | Persist the local task history. |
+| Reporter | Report state changes. |
 
-**以下数字是首轮试验的建议目标，尚未在各节点实测或强制执行。** 预算针对每个节点因启用调度新增的开销，包含观察器、本地调度、短时探针和增量通信。协调器所在节点另列汇总成本。实验进程、模型调用和业务文件传输分项记录，避免把实验并发误当成调度器负载。
+A user's agent sessions share one coordinator per scheduling domain. The first version should select that coordinator statically. It may share a machine with a local scheduler. Exchange only structured capacity, permit and task events on the scheduling channel. Large files use the authorized data channel. Nodes need no full mesh of connections.
 
-| 指标 | 空闲时的建议目标 | 有等待任务时的建议目标 | 超出时如何处理 |
+### Resource budgets and acceptance
+
+**These are proposed initial targets. They require per-node measurements and enforcement checks.** Count the incremental costs of the observer, local scheduler, short probes and extra communication. Report the coordinator's aggregation cost separately. Track experiments, model calls and business file transfers separately so that concurrent workloads do not inflate the scheduler's measured overhead.
+
+| Metric | Idle target | Target with queued jobs | Response if exceeded |
 | --- | --- | --- | --- |
-| CPU | 10 分钟平均不超过单核的 1% | 10 分钟平均不超过单核的 5% | 合并重复查询，延长采样间隔，检查失败重试 |
-| 内存 | 调度进程与探针合计峰值 RSS 不超过 128 MiB | 同一上限，连接和历史有界 | 停收额外订阅，缩减可选历史，保留执行账本 |
-| GPU | 无计算任务、无调度器常驻显存 | 仅查询状态，分配前再复查 | 发现调度本身加载模型或占卡时暂停扩展部署 |
-| 跨节点调度消息 | 无订阅时按需查询。需保持在线时，每分钟双向有效载荷合计不超过 1 KiB | 每分钟双向有效载荷合计不超过 60 KiB | 合并容量变更，延后低优先级刷新，保留许可和对账事件 |
-| 磁盘 | 不周期性落盘完整快照 | 每节点每天新增诊断日志建议不超过 8 MiB，单列账本、测试产物和待复核空间 | 减少重复诊断。若无法可靠写入执行记录，暂停新派发并保留现场 |
+| CPU | At most 1% of one core averaged over 10 minutes | At most 5% of one core averaged over 10 minutes | Coalesce duplicate requests, sample less often and check retries. |
+| Memory | Peak combined scheduler and probe RSS at most 128 MiB | Same cap, with bounded connections and history | Pause new subscriptions and reduce optional history. Retain the execution ledger. |
+| GPU | No computation or resident GPU memory for scheduling | Query status only and recheck before allocation | Pause rollout if the scheduler itself loads a model or occupies a device. |
+| Scheduling messages | Query on demand without subscriptions. If staying connected, at most 1 KiB/min combined in both directions | At most 60 KiB/min combined in both directions | Combine capacity updates and defer low-priority refreshes. Retain permits and reconciliation events. |
+| Disk | No periodic full snapshots on disk | At most 8 MiB of new diagnostic logs per node per day. Account separately for ledgers, test outputs and files pending review. | Reduce duplicate diagnostics. Pause new dispatches and preserve evidence if execution records cannot be written reliably. |
 
-例如，四个节点各按每分钟 1 KiB 汇报，一天共计 `4 × 1,440 × 1 KiB = 5.625 MiB`。这是按链路计一次的应用数据量。SSH 封装、保活、重连和大文件另计。现有不同传输后端的并发和速率控制各自生效，Windows 直传没有统一的网卡限速。不能用进程文件读写量推算网卡流量。
+Four nodes reporting 1 KiB per minute each produce `4 × 1,440 × 1 KiB = 5.625 MiB` per day of application payload, counted once per link. Account separately for SSH framing, keepalives, reconnects and bulk transfers. Different transfer backends apply their own concurrency and rate controls. Direct Windows transfers lack a single interface-wide limit. Process file I/O cannot establish network traffic.
 
-#### 减少重复工作
+#### Avoid duplicate work
 
-- **采样一次，多处使用。** 单次查询优先取新鲜快照。同一节点的多个会话共用观察器，队列扫描共用短期候选缓存。锁定后仍要复查。当前参数见[观察器开销](gpu.md#观察器开销与快照隐私)。
-- **只在需要时通信。** 拟议协议只上报节点标识、版本、采样时间、剩余有效期和可用容量等必要字段。状态不变时合并通知。只有新的成功采样才可更新时效。心跳、转发和重连都不能延长旧快照寿命。
-- **断线时限制请求。** 建议每个节点只保留一个在途刷新，失败后按 1、2、4 秒逐步退避，最长 60 秒并加入随机抖动。重连先取最新状态并核对未决编号。容量通知可以合并，执行许可、释放回执和未知操作必须逐项对账。
-- **大文件独立核算。** 先核对可读副本的版本和摘要。确需传输时，预估增量字节、各并发路线总吞吐、暂存空间和已有负载。传输中断沿用原编号，不能为节约空间覆盖唯一副本。
+- **Share samples.** Use a fresh snapshot for one-off queries. Let sessions on one node share the observer and let queue scans share a short-lived candidate cache. Always check again after locking. See [observer costs and privacy](gpu.md#observer-costs-and-privacy).
+- **Send changes on demand.** Include only necessary fields such as node ID, version, sample time, remaining lifetime and available capacity. Combine unchanged notifications. Only a successful fresh sample can renew validity. Heartbeats, forwarding and reconnection cannot refresh old data.
+- **Bound retries.** Keep at most one refresh in flight per node. On failure, back off for 1, 2, 4 seconds and so on up to 60 seconds with jitter. On reconnection, retrieve current state and reconcile outstanding IDs first. Capacity notifications can be combined. Reconcile permits, release receipts and uncertain operations individually.
+- **Budget large files separately.** Check the versions and digests of readable copies first. If transfer is necessary, estimate incremental bytes, aggregate throughput across routes, staging space and current load. Resume with the original ID. Preserve the only copy even under space pressure.
 
-#### 上线前的测量
+#### Measure before rollout
 
-1. 在相同节点、版本和相近共享负载下，分别记录未启用调度、空闲、多个会话等待同一节点的窗口，每段至少 10 分钟。用隔离样本模拟长队列、慢客户端、过期快照和断线。不得中断真实链路或抢占设备做故障试验。
-2. 单核占用率按本方进程树消耗的 CPU 秒数除以窗口秒数计算，计入已退出探针。记录同一时刻各进程的 RSS 之和的峰值、探针次数和耗时、连接峰值、每分钟双向消息字节与重连次数。共享内存可能重复计入 RSS。按本方连接统计实际网络字节，不能区分时标明未测。
-3. 比较单会话与多会话的探针次数，检查采样频率是否随订阅数成倍增加。断线期间不得形成密集重试、重复提交或使用过期容量。用合成目录验证挂载、链接、他人路径和目标冲突都被拒绝。
-4. 记录测试前后可用空间、文件数、字节数和归档去向。日增量用完整一天的计数验证，短窗口外推只作估算。超标或缺证时列明节点、指标与原因，调整后复测，再决定是否扩大部署。
+1. On the same node and version under comparable background load, record windows of at least 10 minutes each with scheduling disabled, idle and serving several sessions waiting for that node. Use isolated samples for long queues, slow clients, expired snapshots and disconnects. Never interrupt real links or occupy devices to simulate faults.
+2. Divide CPU seconds consumed by the owner's process tree, including exited probes, by elapsed seconds to obtain single-core utilization. Track the peak sum of simultaneous RSS, probe counts and durations, peak connections, bidirectional message bytes per minute and reconnects. Shared pages may count more than once in RSS. Measure network bytes on the owner's connections. Mark them unmeasured if they cannot be isolated.
+3. Compare probe counts for one and multiple sessions. Check whether more subscribers multiply the sampling rate. Disconnections must never cause retry storms, duplicate submissions or use of stale capacity. Use synthetic directories to verify rejection of mounts, links, other users' paths and destination conflicts.
+4. Record free space before and after, file counts, bytes and archive destinations. Verify daily growth with a full day's counts. Label short-window extrapolations as estimates. For missing evidence or exceeded targets, report the node, metric and cause, adjust and retest before expanding.
 
-## 四、针对科研实验增加的特色功能
+## 4. Research workloads
 
-以下能力针对科研实验的比较条件、数据分布和无人值守需求。
+### Reproducible comparisons
 
-### 1. 实验可复现性感知调度
-
-科研实验对资源的要求和普通计算任务存在差异。比如对比 Presage、Round Robin、其他 baseline 时，如果三种方法分别运行在不同型号的 GPU 上，结果可能失去可比性。
-
-建议引入实验组。
+A comparison of Presage, round robin and another baseline can lose validity if the methods run on different GPU models. Express comparable jobs as an experiment group.
 
 ```yaml
 experiment_group:
@@ -483,117 +392,91 @@ experiment_group:
     record_background_load: true
 ```
 
-调度器需要识别以下条件。
+Record which jobs can run in parallel, which require identical hardware or a fixed node, which measurements need isolation from other project jobs and which jobs may use multiple nodes.
 
-- 哪些实验可以并行。
-- 哪些实验需要相同硬件。
-- 哪些任务要求固定节点。
-- 哪些测量不能受到本项目其他任务干扰。
-- 哪些实验允许跨节点分配。
+Isolate only the resources needed for measurement. Other GPUs can run independent jobs. When a shared GPU cannot guarantee exclusivity, record the actual conditions. If exclusivity is mandatory, postpone measurement until it is enforceable. A momentary idle sample cannot establish exclusivity for an entire experiment.
 
-只隔离有测量要求的资源，其他 GPU 仍可继续执行独立任务。对于无法保证独占的共享 GPU，应记录并报告实际测量条件。如果独占是硬性条件而节点无法保证，任务暂不进入测量。观察到 GPU 暂时空闲不能证明测量全程独占。
+### Model and data locality
 
-### 2. 模型与数据位置感知调度
+Each node advertises the resources it already has. An example inventory follows.
 
-每个节点维护已经具备的资源信息。下表为设计示例。
+| Resource | Node A | Node B | Node C |
+| --- | --- | --- | --- |
+| Model-1 | Cached locally | Readable on NAS | Missing |
+| Model-2 | Readable on NAS | Cached locally | Missing |
+| Dataset-1 | Ready | Ready | Ready |
+| Environment-1 | Ready | Ready | Unconfigured |
 
-| 资源 | A | B | 152 |
-|---|---|---|---|
-| Model-1 | 本地缓存 | NAS 可读 | 缺失 |
-| Model-2 | NAS 可读 | 本地缓存 | 缺失 |
-| Dataset-1 | 就绪 | 就绪 | 就绪 |
-| Environment-1 | 就绪 | 就绪 | 未配置 |
+Check versions, digests and access before choosing a node. Reuse ready copies to avoid repeated transfers of large models and datasets. NAS is an optional data source.
 
-当任务提交时，调度器根据实际资源准备情况选择节点，减少重复传输大模型和数据集。NAS 作为可选数据源接入，调度器本身不依赖 NAS。选择节点前核对版本、内容摘要和访问权限。
+### Predicting idle intervals
 
-### 3. 资源空闲历史预测
+With authorization, the GPU Observer can accumulate aggregate statistics on free GPUs by node and time of day, idle interval length, transitions from idle to busy, historical runtimes by job type, queue waits and actual execution times.
 
-已有 GPU Observer，可以逐步积累经过授权的资源统计信息。
+> This GPU is idle now. How likely is it to stay available for a two-hour experiment?
 
-- 每个节点不同时间段的空闲 GPU 数量。
-- 单次空闲持续时间。
-- GPU 从空闲变为忙碌的频率。
-- 不同任务的历史运行时间。
-- 任务等待时间和实际执行时间。
+Start with moving averages and historical quantiles. Consider machine learning only if prediction quality warrants it. Store resource aggregates only. Exclude other users' commands, task contents and personal information. Mark observation gaps as unknown.
 
-未来可以使用这些信息预测一个具体问题。
+### Unattended experiment management
 
-> 这张 GPU 当前虽然空闲，但是否适合运行一个持续两小时的实验？
+A future request might be phrased this way.
 
-初期使用滑动平均、历史分位数等简单统计方法即可，后续根据预测效果决定是否引入机器学习。只保存资源聚合统计，不采集其他用户的命令行、任务内容或个人信息。观测中断期间的状态记为未知。
+> Run these 100 experiment groups tonight. Prefer A and B, keep baselines within each group on matching hardware, use available GPUs automatically and summarize the results tomorrow morning.
 
-### 4. Agent 自主任务管理
+The agent translates intent into declarations and groups. The scheduler manages and tracks authorized work.
 
-用户未来可以直接向 Agent 提出以下要求。
-
-> 今晚把这 100 组实验跑完，优先使用 A 和 B，保证每组 baseline 在相同硬件环境下运行，自动利用空闲 GPU，明早汇总结果。
-
-Agent 负责理解用户意图、生成任务声明和实验组。调度器负责安排和跟踪已授权的任务。
-
-```text
-Agent 生成实验计划
-        │
-        ▼
-校验任务与资源需求
-        │
-        ▼
-提交全局队列
-        │
-        ▼
-自动等待和匹配资源
-        │
-        ▼
-本地准入与执行
-        │
-        ▼
-收集任务状态和结果
-        │
-        ▼
-Agent 汇总实验报告
+```mermaid
+flowchart TD
+    Agent["Agent prepares the experiment plan"] --> Validate["Validate jobs and requirements"]
+    Validate --> Queue["Submit to the global queue"]
+    Queue --> Match["Wait for matching resources"]
+    Match --> Local["Check admission and run locally"]
+    Local --> Collect["Collect status and results"]
+    Collect --> Report["Agent summarizes the experiment"]
 ```
 
-目标是让程序完成日常资源调度，仅在需要制定策略、解释异常和汇总结果时调用模型。当前 `gpu-delegate` 仍使用 `ask` 发送 Agent 消息，可能产生模型调用。
+Use deterministic code for routine placement. Reserve model calls for policy choices, unfamiliar failures and summaries. The existing `gpu-delegate` still sends an agent message through `ask` and may incur model charges.
 
-## 五、当前代码需要提前修正的两个设计问题
+## 5. Two limitations found in the original implementation
 
-本次源码核对发现两个会影响后续智能调度的地方。
+These observations refer to the code reviewed at `03dbdea`. For the later design, see [versioned planning and permits](gpu-planning.md) and [runtime admission](gpu-runtime.md).
 
-### 问题一　任务去重条件过于简单
+### Task identity lacked version information
 
-当前 [gpu.py 中的 fingerprint](../src/agent_bridge/gpu.py#L53) 使用任务名称和参数计算指纹。逻辑可简写为
+The [original fingerprint](https://github.com/cxywhite/agent-bridge/blob/03dbdeae042e5c771ac6cffff5cd754c9ccf6a91/src/agent_bridge/gpu.py#L53-L54) depended on the task name and parameters.
 
 ```text
 fingerprint = hash(task, params)
 ```
 
-未来应该将实验身份扩充为
+The proposed experiment identity includes additional fields.
 
 ```text
-Experiment Fingerprint
-├── 任务类型
-├── 实验参数
-├── 代码版本
-├── 模型版本
-├── 数据集版本
-├── 环境版本
-├── 随机种子
-└── 重复实验编号
+Experiment fingerprint
+|-- Task type
+|-- Experiment parameters
+|-- Code version
+|-- Model version
+|-- Dataset version
+|-- Environment version
+|-- Random seed
++-- Replicate number
 ```
 
-同一个实验更换执行节点，仍然能够识别为同一任务。更换模型、数据集或者代码版本后，可以正确识别为新的实验。
+Moving a job to a different execution node should preserve its identity. Changing code, model or dataset version should identify a new experiment.
 
-升级时为指纹规则标记版本，保留原操作编号和历史记录。旧指纹缺少的字段不能靠猜测补全。结果未知的旧任务继续沿原编号核对。
+Version the fingerprint rules and retain original operation IDs and history during upgrades. Never guess missing fields for old fingerprints. Reconcile uncertain legacy tasks by their original IDs.
 
-### 问题二　当前授权机制绑定具体节点
+### Review was bound to a specific node
 
-当前 [gpu.py 中的审核摘要](../src/agent_bridge/gpu.py#L197) 包含目标节点。如果任务原本批准在 A 执行，改派到 B 后，原有摘要就会失效。该摘要用于核对已审阅内容，授权仍由用户及节点策略决定。
+The [original review digest](https://github.com/cxywhite/agent-bridge/blob/03dbdeae042e5c771ac6cffff5cd754c9ccf6a91/src/agent_bridge/gpu.py#L197-L200) included the target. Reassigning a job from A to B invalidated its digest. A digest checks reviewed content. User authorization and local node policy govern execution.
 
-后续应该支持两级授权。
+Two levels of authorization allow the user to specify a range of eligible nodes.
 
-- **任务授权**明确允许执行的任务内容、节点范围、资源预算和有效期限。
-- **执行许可**记录本次实际分配的节点和执行代次，节点完成选卡后再关联实际 GPU UUID。
+- **Job authorization** defines the approved work, eligible nodes, resource budget and validity period.
+- **Execution permit** binds the actual node and execution generation. Associate the actual GPU UUIDs after device selection.
 
-例如，用户可以限定两个可选节点、最多两张 GPU 和最长 120 分钟的运行时间。
+For example, a user might permit either of two nodes, up to two GPUs and at most 120 minutes of runtime.
 
 ```yaml
 authorization:
@@ -603,30 +486,28 @@ authorization:
   allow_redistribution: true
 ```
 
-在用户明确批准的范围内，调度器能够自动选择节点，不需要每次重新询问用户。每个节点仍需独立校验本地授权。运行时长上限和授权有效期应分别校验。既有单节点审核摘要不会自动扩大到整个调度域。
+Within explicit approval, the scheduler can select a node without asking again. Each node still checks its own authorization. Check the runtime limit and authorization expiry independently. A legacy single-node digest never expands to cover a scheduling domain.
 
-## 六、最终技术选型建议
+## 6. Recommended implementation choices
 
-| 模块 | 推荐技术 | 借鉴来源 |
-|---|---|---|
-| 核心语言 | Python 3.10+ | 现有 Agent Bridge |
-| 持久化存储 | 本地 SQLite | 轻量事务管理 |
-| 资源声明 | 结构化 JSON | HTCondor |
-| 调度算法 | 二分图匹配、Best Fit | 资源匹配 |
-| 优先级 | Priority + Aging | Slurm |
-| 队列优化 | Backfill | Slurm |
-| 任务转移 | 成本感知 Work Stealing | Dask |
-| 调度框架 | 分阶段插件机制 | Kubernetes |
-| 多卡调度 | Placement Groups | Ray |
-| GPU 观察 | NVML | 已有 Observer |
-| 设备管理 | UUID、文件锁、二次复查 | 已有 GPU Pool |
-| 通信 | Agent Bridge 结构化协议 | 现有通信项目 |
-| 智能预测 | 历史统计，后续可选机器学习 | 自主扩展 |
+| Component | Recommendation | Basis |
+| --- | --- | --- |
+| Language | Python 3.10+ | Agent Bridge |
+| Persistence | Local SQLite | Lightweight transactions |
+| Resource declarations | Structured JSON | HTCondor |
+| Matching | Bipartite matching and best fit | Resource matching |
+| Priority | Priority with aging | Slurm |
+| Queue utilization | Backfill | Slurm |
+| Reassignment | Cost-aware work stealing | Dask |
+| Scheduling framework | Staged policies | Kubernetes |
+| Multiple GPUs | Placement groups | Ray |
+| GPU observation | NVML | Existing Observer |
+| Device management | UUIDs, file locks and rechecks | Existing GPU Pool |
+| Communication | Structured Agent Bridge protocol | Existing communication channels |
+| Prediction | Historical statistics, optional machine learning later | Project-specific extension |
 
-第一版继续保持轻量，暂时无需引入 Redis、Kafka、etcd、Kubernetes 集群或 Ray Runtime 等大型依赖。
+Keep the first implementation small. It can borrow these mechanisms without adding Redis, Kafka, etcd, a Kubernetes cluster or the Ray runtime as dependencies.
 
-**以 HTCondor 的资源匹配架构为基础，吸收 Slurm 的队列优化、Dask 的任务转移、Kubernetes 的插件化设计以及 Ray 的多 GPU 调度机制。**
+**Prioritize a common job description, resource advertisements, experiment identity and durable execution permits.** Together they let the scheduler answer what may run, where it fits, whether it has already run and who has the right to start it.
 
-其中最值得优先开发的是统一任务描述、资源声明、实验身份、持久化执行许可。这四项是后续智能调度的基础。
-
-本次调研完成了技术资料和现有源码核对。上述建议的落实情况以[架构说明](architecture.md)和对应版本测试为准。
+This study reviewed technical references and source code. Consult the [architecture guide](architecture.md) and tests for the relevant release to determine which proposals have been implemented.

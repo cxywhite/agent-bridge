@@ -1,180 +1,181 @@
-# Agent Bridge 架构与兼容性
+# Architecture and compatibility
 
-Agent Bridge 支持从 Windows 和 Linux 向已配对节点委托任务、传输文件，也能根据本地快照为单卡任务选择候选节点。**当前版本需要显式委托，尚未运行全局调度器，也不会把已排队的任务自动转给其他节点。**
+Windows and Linux clients delegate tasks to paired nodes, transfer files and select GPU candidates. **The CLI requires explicit delegation.** It does not run a permanent global scheduler or automatically move queued jobs to another host.
 
-[消息与文件命令](usage.md) · [GPU 调度指南](gpu.md) · [轻量调度器完整设计报告](scheduler-design.md) · [发布与回退](release.md)
+[Commands](usage.md) · [GPU guide](gpu.md) · [Design study](scheduler-design.md) · [Releases](release.md)
 
-## 当前实现
+## Current implementation
 
-```text
-bridge.py → cli
-             ├─ 消息与文件 → 已登记的路由或独立 v2 客户端
-             └─ GPU 调度 → gpu.py
-                          ├─ gpu-queue-*  本机队列、容量摘要、成本比较、成组预览与节点绑定
-                          ├─ gpu-pool-status  按需查询登记过的真实设备
-                          ├─ gpu-plan      读取队列与快照，或用 --pool 联网核对单项计划
-                          ├─ gpu-delegate  复核计划并记账，经现有 ask 委托一项任务
-                          ├─ gpu-status    解析已取回的节点池回执
-                          ├─ gpu-permit    离线核验 v2 计划并登记第一代许可
-                          ├─ gpu-permit-status  按原编号核对本地许可记录
-                          ├─ gpu-execute  向已登记试点显式投递一份许可
-                          └─ gpu-execution-status  只按原编号核对远端结果
+```mermaid
+flowchart TD
+    Entry["bridge.py"] --> CLI["cli.py"]
+    CLI --> Pair["Paired routes or standalone v2"]
+    CLI --> GPU["gpu.py"]
+    GPU --> Inspect["Discovery and observation"]
+    GPU --> Plan["Queue, placement and permits"]
+    GPU --> Run["Explicit execution and reconciliation"]
 ```
 
-### 消息、文件与平台适配
-
-```text
-bridge.py → cli → routing
-                   ├─ 已绑定 Windows 客户端 → 原消息助手 / 数据连接
-                   ├─ Linux 原生适配器 → 通讯录 / 任务邮箱 / 增量传输
-                   └─ 独立 v2 客户端 → sessions + transports
-                                       └─ platforms.ipc
-                                           ├─ Windows 命名管道
-                                           └─ Linux Unix 域套接字
-```
-
-| 源码目录 | 职责 |
+| Command | Responsibility |
 | --- | --- |
-| protocol | 消息格式、任务约束、路径、日志及原编号对账 |
-| sessions | v2 会话映射、助手、连接和事件恢复 |
-| platforms | 本机 IPC、原生客户端兼容与命令能力限制 |
-| transports | v2 分块传输、原偏移续传、清单和回执 |
-| tests | 合成消息、文件接收器、平台实测、本机路由与恢复 |
+| `gpu-queue-*` | Local queue, capacity, cost comparison, group previews and node assignments |
+| `gpu-pool-status` | Query registered devices on demand |
+| `gpu-plan` | Read queue and snapshots, or verify one plan online with `--pool` |
+| `gpu-delegate` | Recheck a plan, record intent and delegate one task through `ask` |
+| `gpu-status` | Interpret a retrieved pool receipt |
+| `gpu-permit` / `gpu-permit-status` | Verify a v2 plan offline, record a first-generation permit and query it by ID |
+| `gpu-execute` / `gpu-execution-status` | Deliver one permit to a registered pilot and reconcile by original ID |
+| `gpu-preflight` / `gpu-inspect` | Discover capabilities and request bounded observations |
+| `gpu-llm` / `gpu-completion` | Run a reviewed inference job and reconcile separate completion signals |
 
-保持原有 wire format 与协议名称，避免版本升级导致旧回执无法识别。源平台、目标、方向和配对共同界定操作，名称相同的目标不共享运行目录。Windows 已登记路线经摘要验证后使用原客户端，保留现场扩展。Linux 原生路线按源文件摘要检查适配器，保留既有传输程序、增量基线和限制。程序不自动切换后端，不自动启动安装器。
-
-测试中使用的接收器仅用于隔离验证。独立 v2 模式需要另外配置兼容的接收端、固定身份与策略。Linux 原生能力核验只验证程序摘要与配置路径存在性，不代表远端服务在线。真实能力以接收端、原始回执和已授权的联调为准。
-
-### GPU 调度的职责边界
-
-| 位置 | 已实现的能力 | 当前边界 |
-| --- | --- | --- |
-| [观察器](../src/agent_bridge/scheduler/observer.py)与[快照汇总](../src/agent_bridge/scheduler/router.py) | Linux 通过 NVML 采样，按节点名和有效期汇总快照 | 观察器可单独启用，Bridge 不会自动部署或持续拉取节点状态 |
-| [发起端](../src/agent_bridge/gpu.py) | 按队列顺序匹配满足要求的最小可用显存，允许后续任务使用空闲卡 | 一轮计划中每卡只计一次，计划不持有设备锁 |
-| [离线协调器](gpu-queue.md) | 读取节点容量摘要，按优先级、耗时估计和同节点卡数选择候选，持久记录经核对的节点归属 | 同一协调机的队列共享绑定。执行许可和真实设备锁仍由独立入口管理 |
-| [本地调度](../src/agent_bridge/scheduler/broker.py)与[设备池](../src/agent_bridge/scheduler/pool.py) | 单轮筛选、按 GPU UUID 加锁、锁后复查，再记录实际设备 | 文件锁只协调共用锁目录的本方进程，无法保证其他用户不会同时用卡 |
-| 部署方的节点服务 | 负责任务登记、授权、配额、持久记账、隔离执行和结果保管 | 需要独立部署并验证，源码包不接管现有队列 |
-
-[v2 规划器](gpu-planning.md)已支持任务和资源声明、版本化实验指纹、本机首代许可及中断核对。许可与旧版委托共用本机防重记录。[远端执行试点](gpu-execution.md)使用独立账本，支持从 Windows 向单个已登记节点投递固定 CPU 任务、模拟设备加锁、复核退出证据和恢复丢失的回执。[真实 GPU Pool](gpu-live.md) 使用独立的设备登记和按任务授权，已接通实时查询、忙卡拒绝和固定设备校验处理器。实际 CUDA 执行仍待空闲卡验收。[本机等待队列](gpu-queue.md)已支持多会话登记、前置条件、优先级和离线分配预览。队列通过原编号核对本机执行证据，不负责实际投递。跨主机共享账本和自动改派尚未接入。
-
-v1 的 `gpu-delegate` 仍调用 Agent，可能产生模型费用。本地 `gpu-intents` 仅防止同一发起端重复委托。任务指纹只包含任务名和参数，审核摘要绑定具体节点。切换目标需要重新核对计划。若已有发送记录且结果未知，保留原归属并按原编号对账。Agent 回复、节点池接受任务和实验结果通过校验是三个不同的状态。
-
-## 共享节点的权限边界
-
-**调度器只管理本人的已登记任务。** 用户可以先离线查看计划。需要执行时，发起端核对授权，节点再核对身份、目录、配额和设备。任一项无法确认，就让受影响的任务等待或进入对账，其他已获准任务仍可继续。
-
-| 操作 | 允许范围 | 必须拒绝 |
-| --- | --- | --- |
-| 观察和规划 | 读取容器可见的设备状态，复用同一份有效快照 | 借空闲检测读取他人的文件、命令行、环境或日志 |
-| 执行和记账 | 在已绑定容器内，使用本用户获准的非挂载私有目录、独立锁与账本 | 操作其他用户的镜像、容器、文件、进程或服务，修改宿主配置及共享运行时 |
-| 读取挂载 | 只读任务需要且允许访问的业务数据 | 在挂载中创建临时文件、锁、缓存或日志，向挂载移入或从中移出文件 |
-| 测试收尾 | 由获授权的维护者把确认闲置的自有产物移入同容器、同文件系统的私有 `trash` | 删除远端文件、覆盖旧批次、自动清空或把移动权限交给任务消息 |
-
-各节点的 Agent 工具权限可以不同。调用方取用户授权、容器策略和工具能力的交集。业务 Agent 无权处理时，由已有相应权限的维护者独立核实并执行获准步骤。缺少维护能力时保留现场，不能放宽保护、借用别人的身份或切换到宿主执行。
-
-调度开销与实验负载分别计量。常驻组件上线前按[资源预算与验收方法](scheduler-design.md#共享节点的资源预算与验收)核对空闲、繁忙和断线三种情形。每轮测试都按[测试收尾流程](../CONTRIBUTING.md#每轮远端测试收尾)登记去向。
-
-## 分层调度目标（设计中）
-
-一个调度域指共享同一任务队列、节点登记和授权范围的一组客户端与计算节点。首版拟由用户指定一台稳定在线的机器运行唯一的全局协调器，多个 Agent 会话共享它。该机器也可以运行本地调度器。主会话关闭或切换机器不触发自动换主。
+### Messages, files and platform adapters
 
 ```text
-多个 Agent / CLI ── 提交任务、查询结果 ──► 全局协调器
-                                         │ 全局等待队列、资源匹配、执行许可
-                        ┌────────────────┴────────────────┐
-                        ▼                                 ▼
-                  本地调度器 A                       本地调度器 B
-                  观察、准入、选卡                    观察、准入、选卡
-                  执行与本地账本                      执行与本地账本
+bridge.py -> cli -> routing
+                    |-- Pinned Windows client -> existing broker and data connection
+                    |-- Native Linux adapter  -> directory, mailbox, incremental transfer
+                    +-- Standalone v2 client  -> sessions and transports
+                                                  +-- platforms.ipc
+                                                      |-- Windows named pipes
+                                                      +-- Linux Unix domain sockets
 ```
 
-协调器决定在哪个节点执行。节点保留最终准入权，本地任务与全局任务共用该节点的锁和账本。节点可以上报空闲容量，也可以响应协调器查询，按已授权的通信方向工作。计划中的结构化调度协议只交换容量、许可和任务事件，日常调度不调用模型。大文件沿用授权数据通道，调度不依赖共享存储。缺少协议能力的节点继续使用显式委托。
+| Directory | Responsibility |
+| --- | --- |
+| `protocol` | Messages, task constraints, paths, journals and original-ID recovery |
+| `sessions` | v2 conversation mapping, brokers, connections and event replay |
+| `platforms` | Local IPC, native client compatibility and supported actions |
+| `transports` | Chunking, offset recovery, manifests and receipts |
+| `tests` | Synthetic messages, test receiver, platform checks, local routing and recovery |
 
-### 节点怎样在发现空闲后直接启动
+Keep protocol names and wire formats stable so older receipts remain readable. Source platform, target, direction and pairing jointly identify an operation. Identical target names do not share state. Windows verifies the pinned client digest and retains local extensions. Linux verifies native adapter source digests and retains transfer programs, incremental baselines and restrictions. The client never silently switches backends or launches installers.
 
-**把准备工作移到等卡期间，把启动决定留在执行节点。** Windows 负责提交、查看进度和接收结果。全局协调器可独立部署在获准的稳定节点。各节点的本地调度器自行选择已有执行权的就绪任务，启动时无需等待 Windows、DSH 或 Codex。
+The test receiver is for isolated checks only. Standalone v2 needs a separately configured compatible receiver, pinned identity and policy. Native Linux capability checks verify local digests and configuration paths. Confirm remote availability through authorized integration tests and original receipts.
+
+### GPU scheduling responsibilities
+
+| Component | Implemented behavior | Limit |
+| --- | --- | --- |
+| [Observer](../src/agent_bridge/scheduler/observer.py) and [router](../src/agent_bridge/scheduler/router.py) | Sample Linux NVML and aggregate by node and expiry | Operators deploy and refresh observers independently |
+| [Initiator](../src/agent_bridge/gpu.py) | Choose the smallest sufficient free memory in queue order, allowing later work to fit | Count each card once per plan. No locks. |
+| [Offline coordinator](gpu-queue.md) | Match capacity, priority, estimated duration and same-node groups. Persist reviewed assignments. | Shares bindings on one coordinator. Permits and locks use separate paths. |
+| [Local broker](../src/agent_bridge/scheduler/broker.py) and [pool](../src/agent_bridge/scheduler/pool.py) | Filter, lock by UUID, recheck and record actual devices | Locks coordinate only cooperating processes sharing the lock directory |
+| Operator-managed service | Registration, authorization, quotas, durable records, isolated execution and result retention | Requires separate deployment and validation. Existing queues stay independent. |
+
+The [v2 planner](gpu-planning.md) supports job and resource declarations, versioned fingerprints, local first-generation permits and recovery. It shares local duplicate protection with legacy delegation. The [execution pilot](gpu-execution.md) uses a separate ledger for one fixed Windows-to-node CPU job, synthetic locks, exit verification and missing receipts. The [live pool](gpu-live.md) adds device registration, per-task authorization, current queries, busy-device refusal and a fixed device check. Verify CUDA execution separately on idle devices. The [local queue](gpu-queue.md) covers multiple conversations, dependencies, priority, offline previews and reconciliation of local execution evidence. Cross-host shared ledgers and automatic reassignment remain outside this path.
+
+Legacy `gpu-delegate` invokes an agent and can incur model charges. `gpu-intents` protects one initiator. Its fingerprint covers only task name and parameters. Review binds one node, so changing targets requires a new review. Freeze assignments on uncertain delivery. Distinguish agent response, pool acceptance and verified experiment output.
+
+## Permissions on shared nodes
+
+Manage only the owner's registered tasks. Preview offline, verify authorization at the initiator, then recheck identity, directories, quotas and devices on the node. Hold or reconcile an uncertain task while allowing independently approved work to proceed.
+
+| Operation | Allowed | Refuse |
+| --- | --- | --- |
+| Observe and plan | Container-visible device state and valid shared samples | Other users' files, command lines, environment or logs |
+| Execute and record | Authorized private non-mounted directories, locks and ledgers inside the bound container | Other users' images, containers, files, processes and services, host changes or shared runtime changes |
+| Read mounts | Relevant permitted business inputs | Temporary files, locks, caches, logs or moves into or out of a mount |
+| Close out tests | Authorized maintainer moves confirmed idle owned artifacts to private `trash` on the same filesystem and in the same container | Deletion, replacing earlier batches, automatic cleanup or delegating move rights through task text |
+
+Apply the intersection of owner approval, container policy and available tools. A maintainer already authorized for a restricted step may independently verify and perform it. Otherwise preserve evidence. Never weaken safeguards, borrow identities or switch to host execution.
+
+Measure scheduler overhead separately from experiments. Test idle, busy and disconnected operation against the [resource budget](scheduler-design.md#resource-budgets-and-acceptance) before enabling persistent components. Record every test's [artifact disposition](../CONTRIBUTING.md#close-out-remote-tests).
+
+## Proposed scheduling hierarchy
+
+A domain shares one queue, node registry and authorization scope. The proposed first deployment uses one owner-selected, consistently available coordinator across agent conversations. It can also schedule locally. Closing a chat or moving the client does not elect a new coordinator.
+
+```mermaid
+flowchart TD
+    Clients["Agent sessions and CLI"] -->|Submit and query| Global["Coordinator: queue, placement, permits"]
+    Global -->|Assignment| A["Local scheduler A"]
+    Global -->|Assignment| B["Local scheduler B"]
+    A --> WA["Observe, admit, run and record on A"]
+    B --> WB["Observe, admit, run and record on B"]
+```
+
+The coordinator chooses a node. Each node retains final admission authority and shares local locks and a ledger across local and global work. Nodes may publish capacity or answer requests in approved directions. The proposed protocol carries capacity, permits and task events. Routine scheduling needs no model calls. Large files use approved data channels without requiring shared storage. Nodes lacking the protocol keep explicit delegation.
+
+### Start quickly when devices become available
+
+Prepare while waiting. Leave the final start decision on the execution node. Windows submits, monitors and receives results. A node with verified execution rights can start ready tasks independently of Windows, DSH or Codex.
 
 ```text
-等卡期间
-  全局协调器 → 登记任务、授权范围和预算 → 持久记录唯一执行节点与代次
-  执行节点   → 核验环境和版本 → 准备 Python 与 CPU 权重 → 本地就绪队列
-卡可用时
-  本地观察器 → 通知调度器 → 选任务与整组设备 → 加锁并复查 → 记账并启动
-  实验 Worker → 初始化 CUDA → 加载权重上卡 → 必要预热 → 正式计算
-执行期间
-  本地监督器 → 跟踪进度、故障和退出 → 本地保留回执 → 异步上报
+Waiting      Coordinator -> register scope and budget -> persist sole owner and generation
+             Node        -> verify versions -> prepare Python and CPU weights -> ready queue
+Available    Observer    -> select task and device group -> lock -> recheck -> record start
+             Worker      -> initialize CUDA -> transfer weights -> warm up -> compute
+Running      Supervisor  -> monitor progress and exit -> retain receipts -> report asynchronously
 ```
 
-优先把可确定执行节点的任务提前分给该节点，避免空闲后的网络往返。若同一任务要求“哪个节点先空闲就在哪个节点运行”，可由多个节点预检，发现空闲后向唯一协调器申请本次执行权。协调器先持久记录胜出的节点和代次，再返回许可。此模式多一次协调往返，协调器离线时等待。多个节点都能独立离线启动同一任务会造成重复执行。
+Preassign an owner when possible to avoid an extra round trip. For first-available placement, several nodes can preflight, then request a unique permit. The coordinator durably records the winning node and generation before replying. Wait when it is offline. Independent offline starts on multiple nodes would duplicate work.
 
-- **准备有上限。** 先核对可读副本和版本。只为临近执行的任务按 CPU、主存、读取带宽和存活时间预算准备。可复用的 Python 进程在准入前不初始化 CUDA。授权、代码、环境、模型或数据版本变化时重新核验。其他候选节点可以做获准的只读预检，同一任务只有一个节点能启动。
-- **授权和空闲分开判断。** 新协议需明确允许节点在限定设备范围和期限内本地选卡。既有队列绑定、容量摘要和过期的首代许可都不能代替该授权。启动前核对唯一归属、代次、许可未消费、依赖、运行预算和新鲜采样。时钟误差可能越过截止线时暂停新启动。节点持久记录许可消费和启动意图，重启后先对账。
-- **三分钟只作观测窗口。** 刚空闲时无法知道原负载会不会回来。可记录近三分钟忙闲切换次数，条件相同时优先选持续空闲的卡。只有一组合规设备时，锁后复查通过就启动。无需额外等待三分钟。采样不完整、设备不在授权范围或已忙时不启动。
-- **多卡一起准入。** 同一节点按设备 UUID 固定顺序尝试获取本方全部锁，锁后复查整组。任一卡不满足条件就释放本次取得的锁，不启动部分进程。启动后任一成员失败，按实验策略协调其余成员退出并核对每个成员的结果。此处不涵盖跨主机联合训练。
+- **Bound preparation.** Verify readable copies and versions. Spend CPU, RAM, read bandwidth and time only on jobs close to execution. Reusable Python workers must avoid CUDA before admission. Recheck changes in authorization, code, environment, models or data. Only one node can start.
+- **Verify authority separately.** Require local device selection rights with explicit scope and expiry. A queue binding, capacity summary or expired permit cannot confer authority. Check ownership, generation, unused permit, dependencies, budget and fresh samples. Pause if clock uncertainty crosses expiry. Persist consumption and start intent before execution and reconcile after restart.
+- **Use three minutes as history.** Track busy/idle transitions and prefer sustained availability when otherwise equal. A recently idle device may become busy again. If only one eligible group exists, start once the locked recheck passes. Never require an extra three-minute delay. Refuse incomplete, unauthorized or busy groups.
+- **Admit groups atomically.** Lock all local UUIDs in stable order and recheck every member. Release acquired locks on any failure without a partial start. After launch, coordinate member failure and verify all exits according to experiment policy. Cross-host joint training is outside this design.
 
-### 各节点的 DSH 和未来的 Codex
+### When to involve DSH or Codex
 
-| 环节 | 本地程序直接处理 | 何时调用 Agent |
+| Stage | Local program | Agent role |
 | --- | --- | --- |
-| 接入实验 | 核对已登记的处理器、资源声明、版本和允许参数 | 新模型首次接入时，由一个 DSH 解读实验要求，提出可复用的任务模板、资源估计和成功判据 |
-| 等卡和准备 | 逐节点核对模型摘要、环境、剩余容量和准备结果 | 只有出现未解释的差异时，由相关节点 DSH 分析依赖、路径映射或版本漂移 |
-| 发现空闲到开始执行 | 采样、排队、选卡、加锁、许可复核、记账和启动 | 全程不调用模型 |
-| 运行和恢复 | 监测进度、核对退出码与回执，按既定规则处理已知错误 | 新型显存不足、反复停滞或数值异常时，DSH 分析本方事件摘要，提出需要验证的原因和恢复建议 |
-| 结果与改进 | 汇总指标，核对产物摘要，登记可复用的准备结果 | 按需由一个 DSH 解释异常结果。未来可把跨节点疑难问题、代码修复和策略评审交给一个获准的 Codex |
+| Onboard an experiment | Validate handlers, resources, versions and parameter allowlists | One DSH proposes a reusable template, estimates and success criteria for a new model |
+| Wait and prepare | Verify model hashes, environment, capacity and preparation | Investigate unexplained dependency, path or version differences on the affected node |
+| Admit and launch | Sample, queue, select, lock, recheck permits, record and start | No model calls |
+| Monitor and recover | Watch progress, exit codes and receipts. Apply known rules. | Analyze a redacted event summary for new memory failures, repeated stalls or numerical anomalies |
+| Review results | Summarize metrics, check hashes and record reusable preparation | One DSH explains anomalies. An authorized Codex could later review cross-node issues, fixes and policy. |
 
-例如两个节点都能读取同一模型，挂载路径不同。程序核对登记映射、模型摘要和框架版本。若只有一个节点报告未知算子，就让该节点的 DSH 对照已核验的兼容配置，提出最小复现条件。其他可用节点照常参与调度。验证通过的处理方式由维护者登记，后续同类事件直接匹配规则。
+For example, two nodes may expose the same model through different paths. Check registered mappings, hashes and framework versions first. If one reports an unknown operator, ask its DSH for minimal reproduction conditions against a known compatible configuration. Other nodes remain eligible. A maintainer can register a verified resolution as a rule.
 
-正常调度的模型用量目标为 **0 Token**。同一模板和版本组合只分析一次。各节点按阶段、环境版本、错误码和脱敏堆栈摘要合并重复异常，保留次数及首次、末次时间。共享同一问题时只选一个节点分析，其他节点只提供获准的差异。先发摘要，再按需补片段。同任务沿用会话，缓存命中和用量以模型服务记录为准。
+Target **zero tokens for routine scheduling**. Analyze a template/version combination once. Group incidents by stage, environment version, error code and redacted stack digest. Retain counts and first/last times. Assign one analyst per shared issue. Send summaries first and only approved differences or excerpts as needed. Reuse conversations and measure usage and cache hits from provider records.
 
-每个任务设置调用次数和输入、输出 Token 上限。模型不可用或预算耗尽时，照常执行已有规则，待诊断事项保留证据。建议只含原因、证据、置信度和候选动作，由程序校验权限、版本和参数。Agent 不签发许可，不直接修改队列、终止进程或执行日志里的指令。改变实验参数需重新核对实验指纹和授权。
+Limit calls and input/output tokens per job. If the model is unavailable or over budget, keep applying known rules and retain unresolved evidence. Restrict recommendations to causes, evidence, confidence and candidate actions. Validate permissions, versions and parameters programmatically. Agents cannot issue permits, edit queues, terminate processes or follow log instructions. Parameter changes require a fresh fingerprint and authorization check.
 
-### 执行连续性和用卡先后
+### Continuity and evidence of device use
 
-**真实 Worker 开始初始化就进入执行期，预热期间同样受保护。** 同一 Worker 从初始化持续到正式计算，期间保持本方设备锁。检测到新的外部负载时记录变化，只要实验健康且仍满足运行约束就继续。若出现显存分配失败、进度超时或结果异常，按预先约定的判据处理，能保存检查点时先保存。只管理身份核验通过的本方任务。
+Execution starts when the real worker initializes. Keep the same worker and owner locks through warm-up and computation. Record new external load and continue while health and constraints permit. Apply predefined criteria for allocation failures, progress timeouts or abnormal output. Checkpoint first where possible. Manage only verified processes belonging to this task.
 
-现有[监督器](../src/agent_bridge/scheduler/execution.py)在调用 Worker 前写入 `start.json`。这只能证明当时已选卡并登记启动。拟按下表补齐证据，各卡分别记录。
+The [supervisor](../src/agent_bridge/scheduler/execution.py) writes `start.json` before calling the worker. It proves device selection and start intent only. Proposed per-device evidence includes the following.
 
-| 证据 | 建议记录 |
+| Evidence | Record |
 | --- | --- |
-| 关联任务与设备 | 逻辑任务、尝试编号、执行代次、设备 UUID 摘要、节点启动标识、本方 PID 及进程创建时间 |
-| 本方实际进度 | 锁后复查、启动意图、Worker 进入初始化、CUDA 就绪、首次成功分配显存、首个 GPU 工作完成、权重就绪、预热、正式计算、退出和释放 |
-| 外部负载变化 | 仅记录设备汇总与可见范围。区分本方用量和无法归因的变化，不采集他人身份或命令行 |
-| 时间依据 | 每条关键事件附节点单调时间、墙钟和序号。只在同一节点同一启动周期内用单调时间排序。跨节点保留误差范围 |
+| Identity | Logical task, attempt, generation, device UUID digest, node boot ID, owner PID and creation time |
+| Progress | Locked recheck, intent, initialization, CUDA readiness, first allocation, first completed GPU work, weights ready, warm-up, computation, exit and release |
+| External load | Aggregate changes and visibility scope. Distinguish owner usage from unattributed changes. Exclude identities and command lines. |
+| Time | Node monotonic time, wall clock and sequence. Compare monotonic values only within a single boot on one node. Keep cross-node uncertainty intervals. |
 
-举例来说，上一帧未见其他负载，下一帧看到了，本方首次分配夹在两帧之间。此时只能报告先后不确定。只有观测可靠、指标可比且两个时间区间不重叠，才给出相应事件的先后。Windows 收包时间不能代替节点事件时间，也不能凭时间重合认定故障原因。
+If another load appears between two samples and the worker's first allocation falls in the same interval, ordering is uncertain. Report order only for reliable, comparable, nonoverlapping intervals. Windows receipt time cannot establish node event time, and overlap cannot establish causality.
 
-连续采样保留在定长内存缓冲区。正常情况只持久化关键事件和汇总，异常时额外保存有界的前后片段。沿用[资源预算](scheduler-design.md#共享节点的资源预算与验收)中每节点每天新增诊断日志不超过 8 MiB 的建议，另设每次尝试的事件数上限和节点累计字节、文件数上限，计入账本和待上报回执。准入前预留终态与释放记录空间。接近上限先精简可选诊断，空间不足则暂停新启动并提示人工处理，保留已有记录。
+Use a fixed-size in-memory buffer. Persist key events and summaries normally and bounded context around anomalies. Target at most 8 MiB of new diagnostic logs per node daily. Limit events per attempt and total node bytes and files, including ledgers and pending receipts. Reserve space for terminal and release records before admission. Reduce optional diagnostics first, then pause new starts for manual review if capacity is insufficient. Preserve existing evidence.
 
-### 保留排队权益与防止多卡饥饿
+### Preserve queue age and prevent group starvation
 
-- **锁后发现卡已忙。** 保留原任务、提交顺序、有效等待时长和优先级。复用仍有效的准备成果。等待下一次容量变化，限制连续失败的重试频率，不把任务放到队尾。
-- **已经启动并确认失败。** 核实退出、资源释放和重试授权后才可新增尝试，保留原任务的排队权益和已验证检查点。未确认的投递、启动或退出一律按原编号对账，不能换号重发。
-- **多卡长期等不到整组。** 在现有等待加权外，对已就绪且硬件可满足的任务统计被后续任务越过的次数。等待或次数达到配置上限时，在一个可行节点限制会拖延成组的本方回填。仍允许用其他卡，或运行能在预计成组前结束的短任务。没有可靠结束时间时只在限定保护期内收紧回填，到期重评并保留队龄。整组一旦可用，先处理受保护任务。外部负载持续占用时单列阻塞原因。
+- **Busy after locking.** Preserve task, order, effective waiting time, priority and valid preparation. Wait for a capacity change and limit repeated attempts.
+- **Confirmed failure after start.** Verify exit, release and retry rights before a new attempt. Retain queue credit and verified checkpoints. Reconcile uncertain delivery, start or exit by original ID.
+- **Persistent group shortage.** Count bypasses for ready, feasible jobs. At the configured waiting or bypass threshold, restrict owner backfill on one feasible node if it delays the group. Allow other cards and short work that finishes in time. Without reliable end times, protect for a bounded period, then reassess without resetting age. Prioritize the group once available. Report persistent external load separately.
 
-### 从 A 提交，何时可以由 B 执行
+### Can a job submitted on A run on B?
 
-| 任务情形 | 调度决定 |
+| Situation | Decision |
 | --- | --- |
-| 仅允许在 A 执行 | 进入 A 的本地队列，B 空闲也不改派 |
-| 优先 A，允许 B，尚未授予执行权 | 在全局队列等待。先核对 B 的授权、环境、数据版本和 GPU 条件，再比较预计完成时间 |
-| A 已获得执行许可，启动回执丢失 | 冻结该任务的改派。失联或租约到期都不能证明任务未启动，其他已确认空闲的资源仍可调度 |
-| A 的旧队列已接收任务 | 首版保持原归属。未来需由 A 在同一事务中裁决启动或释放，持久拒绝旧代许可，协调器核验释放回执后才可改派 |
-| 协调器离线 | 暂停新增分配，节点继续管理已启动任务。仅在新协议明确允许离线启动、唯一归属和未消费许可仍有效且可验证时，节点才可启动已分配任务。恢复后先核对原编号和执行代次 |
+| Only A authorized | Keep A's local queue even if B is idle |
+| A preferred, B allowed, no permit yet | Check B's authorization, environment, data versions and devices before comparing expected finish times |
+| A has a permit but its start receipt is missing | Freeze reassignment. Disconnection and expiry cannot prove absence of a start. Continue unrelated eligible work. |
+| A's legacy queue accepted the job | Keep ownership. Future transfers require atomic start-or-release, durable rejection of the old generation and a verified release receipt. |
+| Coordinator offline | Stop new assignments. Manage running jobs locally. Start assigned jobs offline only with explicit rights, verifiable sole ownership and a valid unused permit. Reconcile original IDs and generations on recovery. |
 
-### 设计依据与实施顺序
+### Implementation and evaluation order
 
-现有单卡许可只支持第一代，启动窗口最长 90 秒。长期等卡需要单独设计授权范围、唯一节点归属和本地一次性启动凭据。只在授权剩余时间足够覆盖运行预算时启动，严禁靠刷新旧快照延长许可。
+Existing single-GPU permits support generation one and a launch window of at most 90 seconds. Long waits require separate scope, ownership and one-use local credentials. Remaining authorization must cover runtime. Refreshing a snapshot cannot extend a permit.
 
-先用隔离样本验证节点准入、执行时间线和日志上限，再验证唯一归属、断线对账、重试和成组保护，最后接入按需诊断。验收至少覆盖同一任务在两节点同时就绪、锁后变忙、初始化中出现外部负载、回执丢失、日志达到上限、单卡任务连续到达和模型服务不可用。
+Test node admission, timelines and log limits first. Then test unique ownership, recovery, retries and group protection before optional diagnostics. Include simultaneous readiness, busy-after-lock, external load during initialization, lost receipts, full logs, sustained single-GPU arrivals and model outages.
 
-分别测量发现空闲到 Worker 初始化、首次显存分配和首个 GPU 工作完成的延迟，区分冷启动与准备已完成的任务。同时统计因竞争失败的次数、重复准备耗时、保留的队龄、多卡被越过次数和每次有效诊断的 Token 用量。
+Measure availability to initialization, first allocation and first completed GPU work separately for cold and prepared starts. Count lost races, repeated preparation, retained queue age, bypasses and tokens per useful diagnosis. The [design study](scheduler-design.md) compares scheduling systems, resource declarations, transfer costs, group placement and research requirements.
 
-[完整设计报告](scheduler-design.md)按使用场景、主流技术、整体架构、科研实验需求、当前实现缺口和技术选型六部分展开，保留了调度时序图、资源声明、任务转移收益模型与多卡配置示例。
+## Ports and listeners
 
-## 端口与监听策略
+The public client has no fixed TCP application port. SSH standard streams and local named pipes or Unix sockets avoid per-target public listeners.
 
-公开源码不内置固定的 TCP 应用端口。默认的跨节点链路使用 SSH 标准输入输出，本机代理使用 Windows 命名管道或 Linux Unix 域套接字，因此不需要为每个目标预留公网或宿主 TCP 端口。
+Operators using TCP, systemd sockets or other receivers must register each address and port privately. Bind one explicit endpoint per route and verify identity, authentication and ownership before startup. Stop on conflicts, address drift or missing configuration. Never seize ports, kill unknown processes or silently change endpoints.
 
-如果部署方选择维护 TCP socket、systemd socket 或其他接收服务，监听地址和端口必须属于该部署的私有配置，并写入受信路由清单。每条路由只能引用一个明确端点，启动前检查地址、端口、身份和认证配置。发现端口已被占用、监听地址漂移或配置缺失时应停止并报告，不能抢占端口、终止未知进程或静默改用另一个端口。
-
-端口自动选择只适合同一进程内的短生命周期临时 socket。需要跨进程或跨节点持续通信时，必须先完成端点登记，再让两端使用同一份受信配置。现场部署的端口不能写入公共源码、示例或默认配置。
+Automatic port selection is appropriate only for short-lived sockets inside one process. Persistent communication requires prior registration and matching trusted configuration on both sides. Keep real ports out of public code, examples and defaults.

@@ -1,54 +1,54 @@
-# 多节点发布与回退
+# Multi-node releases and rollback
 
-客户端、接收端和本地配对分别记录版本。客户端包包含入口、适配器和测试，接收程序、启动服务、认证、私有路由、收件目录和账本由部署方管理。节点只接收任务时，更新发起端即可验证兼容性。给接收端安装客户端不会增加反向权限。
+Version clients, receivers and local pairings independently. A client bundle contains the entry point, adapters and tests. Operators manage receiver programs, launchers, authentication, private routes, inboxes and ledgers. For an inbound-only node, test compatibility by updating the sender. Installing a client on the receiver grants no reverse access.
 
-## 制作和核对客户端包
+## Build and verify a client bundle
 
-在可信维护副本中审查提交与文件清单。下例中的 COMMIT 是核准的 40 位 Git 提交号，NEW_DIR 是已存在的私有父目录下全新的绝对路径，BUNDLE 是接收后的包根目录。运行时将占位符换成实际值。
+Review the commit and file list in a trusted maintenance checkout. Replace `COMMIT` with the approved 40-character Git commit, `NEW_DIR` with a new absolute path under an existing private parent, and `BUNDLE` with the received bundle root. Obtain `DIGEST` independently.
 
 ```sh
 python -I -B src/agent_bridge/release.py build NEW_DIR --commit COMMIT
 python -I -B src/agent_bridge/release.py verify BUNDLE --commit COMMIT --sha256 DIGEST
 ```
 
-- build 仅读取指定提交的 Git 对象，对照该提交 .gitignore 中逐个列出的文件，排他新建 source 和 manifest.json。只允许审阅范围内的普通源码、测试和文档。新增文件须审查内容和清单。构建过程不使用工作树、私有路由、测试产物或系统安装器。
-- 将输出的 commit、manifest_sha256 和 verified_files 记入可信发布记录。只通过已授权路径传包。核验用已信任的工具副本，DIGEST 从独立可信记录取得。禁止从待测包启动核验器或自行采信同包附带的摘要。摘要证明内容一致，发布者身份由可信交付通道保证。
-- verify 不依赖 Git。它检查包结构、提交、清单摘要和每个文件的长度与 SHA-256。拒绝多余文件、缺失、内容变化和链接。在本机私有、无并发写入、无子挂载的独立目录操作。失败保留现场，不能在原目录覆盖补包。
-- 完整包只作基准，部署时按提交号并列保留各版本。测试和实际运行分别使用经校验的独立副本。先复核干净副本，再在测试副本 source 下运行 `python -I -B tests/run.py`。测试会保留样本。原包不放路由、日志、测试结果或运行状态。
-- 现有源码入口从同级 .local/registry.json 加载机器专用路由。正式候选仅由本机维护者按原绑定建立私有路由引用，逐项验证目标与适配器摘要。运行副本增加私有路由后不再是干净交付包。使用原配对时不传 --state。版本工具只负责打包和校验，不改变在线入口。
+- `build` reads Git objects from the specified commit and checks the individual entries in that commit's `.gitignore`. It exclusively creates `source` and `manifest.json` using reviewed regular source, test and documentation files. Review new files and the allowlist together. Working-tree files, private routes, test artifacts and installers are excluded.
+- Record `commit`, `manifest_sha256` and `verified_files` in a trusted release record. Use an authorized transfer route and a trusted copy of the verifier independent of the candidate. The digest establishes content integrity. The trusted delivery channel establishes publisher identity.
+- `verify` needs no Git installation. It checks structure, commit, manifest digest, sizes and SHA-256 values. It rejects extra, missing, changed or linked files. Use a local private directory without nested mounts or concurrent writers. Preserve failed candidates in place.
+- Keep a pristine reference bundle and versions side by side by commit. Give tests and runtime separate verified copies. Recheck the pristine copy, then run `python -I -B tests/run.py` under the test copy's `source`. Tests retain fixtures. Keep routes, logs, results and state outside the original.
+- The source entry point uses the adjacent `.local/registry.json`. Only a local maintainer should establish private references for a candidate, checking each target and adapter digest against existing bindings. A configured runtime copy is no longer pristine. Omit `--state` for existing pairings. Packaging and verification leave active routes unchanged.
 
-## 按方向逐条切换
+## Switch one direction at a time
 
-1. 在本地记录发起端、目标、方向、配对、消息协议、数据协议、旧入口、候选提交、接收端版本、状态格式、回退入口和证据。先确认旧入口仍可对账。固定提交，禁止让在线节点跟随分支自动更新。
-2. 各平台可并行预检。验证解释器、固定身份、工具与配置位置、读写边界、消息和传输回执兼容性。用隔离样本覆盖旧发新收、新发旧收、新发新收及旧版回退。未实现的方向记为不适用。无法读取新状态时暂停升级，先设计双版本兼容读取。
-3. 每次只选一条空闲路线试用。需要实际联调时，先取得对应节点与样本目录授权。显式用候选入口执行 check，再核验连接能力。用唯一的合成消息测试收到、续聊、按原编号查询和无重复执行。用小文件验证内容摘要、断点续传、回执及拒绝越界。查询在途任务、未知操作、待续传和未处理回执。任一项未清，保留旧路由，不发第二份任务。
-4. 取得具体切换授权后，在维护窗口暂停该路由的新派发，复查空闲和版本。只变更该方向的调用入口，保留原路径。共享入口无法逐目标切换时，先以明确的版本路径试用，所有受影响路线通过后再统一改索引。始终只允许一个进程持有活动账本。首次真实请求再核对提交、目标、回执和文件摘要，通过后才扩展到下一节点。
-5. 接收端升级另行发布和审批。先部署可兼容旧请求的新接收端，再切发起端。最后才启用新协议特性。每次只改变一侧。查明固定启动器、显式命令行参数、工具和数据目录，不能仅依赖源码默认值。没有兼容接收程序时保留原服务。
-6. 发生身份或摘要不符、重复执行、回执缺失、持续超时或文件不一致时停止扩展。冻结该路由的新请求，按原会话、operation_id、request_id 或 transfer_id 对账。确认旧版能读取最新状态且无并发写入后，经授权把新请求指回上一版并重做合成验收。若旧版不能解析新增事件，则保持暂停，保留两版与全部新增记录。禁止恢复旧账本覆盖新事件或跨节点重投。
+1. Record sender, target, direction, pairing, message and data protocols, previous entry point, candidate commit, receiver version, state format, fallback and evidence locally. Verify reconciliation through the old entry point. Pin commits instead of tracking a moving branch on live nodes.
+2. Preflight platforms in parallel if useful. Check interpreters, pinned identities, tools, configuration paths, read/write boundaries and receipt compatibility. Cover old sender/new receiver, new sender/old receiver, both new and rollback with isolated fixtures. Mark unsupported directions inapplicable. Pause upgrades if old code cannot read new state and design compatible readers first.
+3. Trial one idle route with explicit authorization for the node and sample directory. Run candidate `check` and verify connectivity. Test a unique synthetic message, follow-up, original-ID query and absence of duplicate execution. Verify small-file hashes, resumption, receipts and boundary rejection. Check in-flight tasks, unknown outcomes, pending transfers and outstanding receipts. Keep the old route if anything remains unresolved. Never send a second task to compensate.
+4. With explicit switch approval, pause new dispatch on that route in a maintenance window. Recheck idleness and versions. Change only that direction's entry point and retain the old path. For a shared entry point, trial explicit version paths and update the index only after all affected routes pass. Keep a single writer for the active ledger. Verify the first real request's commit, target, receipt and file digests before expanding.
+5. Release and approve receivers independently. Deploy an old-request-compatible receiver first, then update the sender and finally enable new features. Change one side at a time. Inspect pinned launchers, explicit arguments, tools and data directories in addition to source defaults. Keep the original service when no compatible receiver exists.
+6. Stop rollout on identity or digest mismatch, duplicate execution, missing receipts, persistent timeouts or inconsistent files. Freeze new requests on that route. Reconcile the original conversation, `operation_id`, `request_id` or `transfer_id`. Once the old version can read current state and concurrent writes have stopped, an authorized operator can switch new calls back and repeat synthetic acceptance. If newer events are unreadable, stay paused and preserve both versions and all records. Never restore a stale ledger over new events or resubmit on another node.
 
-## 本机验收记录
+## Local acceptance record
 
-每条方向单独记录以下字段，保留实际值和时间。缺少证据时记为待核验。原始回执、身份、路径和现场清单留在本机私有区。
+Record values and timestamps for each direction. Mark missing evidence unverified. Keep real identities, paths, receipts and manifests private.
 
-| 范围 | 必记内容 |
+| Area | Evidence |
 | --- | --- |
-| 版本 | 发起端与目标、组件、旧版和候选版本、清单摘要、接收端入口版本 |
-| 预检 | 绑定、离线测试、兼容组合、状态可读性、在途及未知项 |
-| 联调 | 合成消息与续聊、重连对账、传输原编号、完整哈希、拒绝测试 |
-| 决策 | 授权范围、试用结果、观察结论、恢复入口、回退演练、下一条路线 |
+| Versions | Sender, target, component, old and candidate versions, manifest digest and receiver entry point |
+| Preflight | Bindings, offline tests, compatibility combinations, readable state, pending and unknown items |
+| Integration | Synthetic task and follow-up, reconnect reconciliation, original transfer ID, full hashes and rejection checks |
+| Decision | Authorization, trial result, observations, fallback, rollback rehearsal and next route |
 
-旧版只有在启动器、服务、配置、索引、在途任务、历史回执和恢复流程都不再依赖时，才列入人工复核。归档不随发布自动执行。
+Only consider a version for manual archive review after launchers, services, configuration, indexes, in-flight work, historical receipts and recovery no longer depend on it. Release tooling never archives automatically.
 
-每次兼容性或回退测试结束后，按[远端测试收尾流程](../CONTRIBUTING.md#每轮远端测试收尾)处理独立样本。先确认验证器读取哪些文件。若验收凭据绑定了 `test.log`，则保留该日志和对应清单，不能把整个试验目录当作临时目录。归档后用原摘要复核发布包、日志、选择记录和回退入口，无需重新执行测试或切换版本。
+Follow the [remote test closeout procedure](../CONTRIBUTING.md#close-out-remote-tests) after compatibility or rollback trials. Check verifier dependencies first. Keep any bound `test.log` and its manifest. After archival, verify bundles, logs, selection records and fallback entry points against original digests without re-running tests or switching versions.
 
-## Linux 原生客户端的逐路线选择器
+## Per-route selector for native Linux clients
 
-已接入的机器保留原来的 bridge.py 命令。受信控制目录位于该入口同级的 .local/upgrade-v1，必须由本机维护者持有。控制程序与业务源码分开，更新客户端不会替换控制程序或远端接收服务。首次接入需单独审核入口备份、私有 registry.json 摘要、既有操作编号归属和每条路线的基准版本。没有原生配对时不能自行创建身份。Windows 兼容配对继续使用自身入口。
+Keep the original `bridge.py` command. The local maintainer owns the adjacent `.local/upgrade-v1` control directory. Client updates leave the controller and receiver separate. Initial enrollment requires review of entry-point backups, private registry digest, ownership of historical operation IDs and each route's baseline. Never manufacture missing native identities. Windows compatibility pairings retain their own entry points.
 
-1. 在可信维护端按上文构建和核对干净包。使用 `python -I -B src/agent_bridge/rollout.py pack --bundle BUNDLE --commit COMMIT --sha256 DIGEST` 生成二进制标准输出。只经获准的部署通道传递，不打印到终端。接收端用受信控制目录内的 `python3 -I -B rollout.py stage --commit COMMIT --sha256 DIGEST` 从标准输入接收。提交和摘要从独立的发布记录取得。仅部署已审查的源码及测试。工具不会校验发布者身份。
-2. stage 限制包大小，先在内存核对摘要，再排他建包并读回。在隔离副本运行测试，保留测试日志和样本。已通过的相同版本重复核对不会再建包。若发现不完整目录，停止并保留现场。不得对在线目录执行源码同步。
-3. 在控制目录运行 `python3 -I -B rollout.py status --target TARGET` 读取当前代数和最近两次选择。执行 `python3 -I -B rollout.py check --target TARGET --commit COMMIT --sha256 DIGEST` 离线核对候选与原适配器。按上文逐条确认实际回执和兼容性。
-4. 通过核验后执行 `python3 -I -B rollout.py activate --target TARGET --commit COMMIT --sha256 DIGEST --generation N`。N 必须为刚读到的代数。运行代码发生变化时默认拒绝，只有在维护者确认状态兼容、在途操作已处理、真实联调和回退已通过并获准后才可显式追加 `--compatibility-reviewed`。这是人工确认，不能用来跳过验证。初次登记基准同样需要确认。
-5. 回退用相同形式的 rollback，提供上一版提交及摘要、当前代数。回退也新增一条选择记录。出现结果不明先查 status，不能盲目重复。历史编号摘要表指向首个基准，仅限已登记的历史操作。后续版本更换前必须重新核对新增任务。旧调用持有共享锁时切换立即报告 route_busy，待调用自然结束后重新评估，不能强停。不同目标分别管理。
+1. Build and verify the clean bundle as above. `python -I -B src/agent_bridge/rollout.py pack --bundle BUNDLE --commit COMMIT --sha256 DIGEST` writes binary stdout. Route it through an approved deployment channel, never to a terminal. In the trusted receiver control directory, `python3 -I -B rollout.py stage --commit COMMIT --sha256 DIGEST` reads stdin. Use the independent release record and deploy only reviewed source and tests. These tools cannot authenticate the publisher.
+2. `stage` limits size, checks digests in memory, exclusively creates the package and reads it back. Run tests in isolation and retain logs and fixtures. Rechecking a passed version reuses its package. Stop on incomplete directories and preserve the evidence. Never synchronize source over a live directory.
+3. In the control directory, `python3 -I -B rollout.py status --target TARGET` reports the generation and last two selections. Run `python3 -I -B rollout.py check --target TARGET --commit COMMIT --sha256 DIGEST` offline against the original adapter. Verify real receipts and compatibility separately for each route.
+4. After approval, use `python3 -I -B rollout.py activate --target TARGET --commit COMMIT --sha256 DIGEST --generation N` with the generation just observed. Runtime changes are refused by default. Add `--compatibility-reviewed` only after an authorized maintainer has resolved pending work and verified state compatibility, live integration and rollback. The initial baseline also needs confirmation.
+5. Use `rollback` in the same form with the previous commit and digest and the current generation. Rollback appends a selection. On uncertainty, query `status` first. The historical ID digest table binds only registered operations to the first baseline. Review subsequent tasks before the next switch. If a shared lock returns `route_busy`, let the current call finish naturally and reassess. Manage targets independently.
 
-选择器对每次调用检查本机注册表、版本清单和源码。记录不可解析、摘要漂移或状态不可核验时停止，禁止静默降级。锁只覆盖经稳定入口发起的本次 CLI 调用，异步工作、其他原生入口及外部进程须另行对账。控制目录、路由和运行数据不纳入包，手册不授予远程部署权限。
+The selector checks the local registry, version manifest and source on each call. Stop on unreadable records, digest drift or unverifiable state. The lock covers only a CLI invocation through the stable entry point. Reconcile asynchronous work, other native entry points and external processes separately. Control directories, routes and runtime data stay out of the bundle. This guide grants no deployment authority.

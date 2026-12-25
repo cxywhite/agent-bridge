@@ -1,83 +1,93 @@
-# Linux 执行进程与 Ouro 推理
+# Linux workers and Ouro inference
 
-**Windows 维护端可以按需检查 Linux 子进程和模型文件头。** 两个检查入口都不会申请 GPU、登记业务任务或修改部署。Ouro 执行处理器由受信 Linux 宿主单独组装，现有 `gpu-execute --pool` 仍只接收原有登记任务。
+Windows operators can check Linux process isolation and model headers without allocating GPU memory, registering a job or changing a deployment. A trusted Linux host sets up the Ouro handler separately. `gpu-execute --pool` continues to accept only its existing registered tasks.
 
-## 一条命令执行已登记的推理
+## Run a registered inference job
 
-Windows 统一入口提供 `gpu-llm`。当前模型为 Ouro-1.4B，支持固定前向校验和给定输入 token 后预测下一个 token。每次只做一次前向，单卡或同节点双卡，最长 45 秒。没有常驻服务、跨机分片或任意脚本执行。
+`gpu-llm` runs one forward pass of Ouro-1.4B. Choose a fixed reference check or predict the next token from reviewed input IDs. The worker uses one or two GPUs on one node with a 45-second budget. It provides no persistent inference service, cross-host sharding or arbitrary script execution.
 
-**调用方**先确认本次任务、节点范围和审批。使用维护者交付的首选节点、批次、审核摘要及原操作编号。以下 PowerShell 变量须来自同一份审核记录。在项目根目录执行，其他工作目录请将 `bridge.py` 换为统一入口绝对路径。
+**Before submitting**, confirm the job, eligible nodes and authorization. Take the preferred node, batch, review digest and operation ID from the same operator review. Run this PowerShell command at the repository root or use the absolute path to `bridge.py`.
 
 ```powershell
 python -I -B bridge.py --target $preferred gpu-llm --batch $batch --review-sha256 $review --operation-id $operation
 ```
 
-连接中断或结果未知时，保留首选节点和全部参数，追加 `--status` 对账。程序读取本机意图，自动查询实际执行节点。已有意图时重复原命令也只查询。仅有入队记录时，`--status` 离线返回 `queued` 或 `review_expired` 及累计等待时间，无记录时返回错误。查询不会发起实验。
+After a disconnect or uncertain outcome, append `--status` to the same command. Keep the preferred target and all original arguments. The client reads the local intent to find the actual execution node. Even repeating the original command with a recorded intent only queries that operation. If only a queue record exists, `--status` returns `queued` or `review_expired` and the accumulated wait offline. A missing record is an error. Status checks never launch an experiment.
 
-| 回执 | 处理 |
+| Receipt | What to do |
 | --- | --- |
-| `waiting_for_gpu` | 本次没有许可和投递。检查 `observed`，空数组表示没有候选，`null` 和 `expired_targets` 表示样本过期。无后台轮询，需要时在授权有效期内使用同一编号重新检查 |
-| `waiting_for_capacity` | 没有节点通过当前 CPU、内存和证据时效检查。查看 `admission` 和 `expired_targets`，未发执行许可 |
-| `completed` 且 `acknowledged=true` | 核对实际 `target`、`cards`、各卡退出码和结果摘要。预测任务还返回 `next_token_id`，需要用对应模型的分词器解释 |
-| `not_started`、`failed` 或 `reconcile` | 保留原编号、原因和证据。先按原号对账，禁止改号重发 |
+| `waiting_for_gpu` | No permit or dispatch. In `observed`, an empty array means no candidates. A `null` entry with `expired_targets` means the sample expired. There is no background polling. Recheck under the same ID while authorization is valid. |
+| `waiting_for_capacity` | No node passed the CPU, memory and freshness checks. Inspect `admission` and `expired_targets`. No permit was issued. |
+| `completed` with `acknowledged=true` | Check the actual `target`, `cards`, per-device exit codes and result digest. Decode `next_token_id` with the matching model tokenizer for prediction jobs. |
+| `not_started`, `failed` or `reconcile` | Preserve the original ID, reason and evidence. Reconcile by that ID. Never resubmit with a different ID. |
 
-**维护者**先按[独立批次验收](#独立批次的短时验收)完成各目标的 `stage` 与 `tests`。私有审核表在既有 `batch`、`pin`、`nodes`、`profile`、`until` 之外加入 `jobs`，以全新操作 UUID 为键，核验整份表的规范摘要。以下为单条声明示例。
+### Register a job
+
+Operators first complete `stage` and `tests` on each target in an [isolated batch](#short-tests-in-an-isolated-batch). Add `jobs` to the existing `batch`, `pin`, `nodes`, `profile` and `until` fields in the private review. Key each declaration by a new operation UUID and verify the canonical digest of the entire review. One declaration might look like this.
 
 ```json
 {"task":"ouro-next-token","model":"Ouro-1.4B","targets":["east","west"],"cards":1,"input_ids":[0,42,314,152]}
 ```
 
-首选执行目标必须排在第一位。每项任务的 `targets` 只列有权执行该模型的节点。审核表可另设顶层 `observers`，将只读目标映射到维护端预先核验的端点与容器摘要 `attempts.checksum((cfg, cid))`。两类目标互斥，合计最多四台。只读端点不会出现在许可中，不能补齐另一台的双卡需求。
+List the preferred target first. Every entry in `targets` must be authorized to run this model. A separate top-level `observers` map can bind each read-only target to the operator's verified endpoint and container digest, `attempts.checksum((cfg, cid))`. The two sets are disjoint and allow at most four nodes in total. Observers never receive execution permits or contribute devices to another node's group.
 
-核对本机绑定后，每个执行节点独立完成批次复核和采样。决策最多等 9 秒，已有合格整组时只再等最多 150 毫秒比较接近同时返回的候选。超过 5 秒的观察不参与选卡。普通连接超时仅排除该目标。对账时检查 `decision.unavailable`、`decision.observers` 和 `decision.estimates_ms`。其中 `deadline` 和 `pending` 表示裁决时未取得结果，不能推断设备忙。只读请求可能稍后结束，不能触发第二次启动。
+After local binding checks, each execution node independently verifies the batch and samples its devices. The decision waits up to 9 seconds. Once an eligible group appears, the coordinator allows up to 150 ms more to compare near-simultaneous replies. Samples older than 5 seconds are ineligible. An ordinary connection timeout excludes only that node. Check `decision.unavailable`, `decision.observers` and `decision.estimates_ms`. Both `deadline` and `pending` indicate missing results at decision time. Neither proves the devices were busy. Late observation replies cannot trigger another launch.
 
-同一编号在投递前保留 `queued_at_ns`，重复检查时按最初入队时间计算 `waited_ms`。等待时间包含发现和核验开销。节点读取权重、重新采样、整组加锁并复核后才能执行。每节点每批次各卡数最多执行一次，保留意图、证据和结果。
+The client preserves `queued_at_ns` for the same ID before dispatch. Subsequent `waited_ms` values include all discovery and verification time since the first queue entry. The node reads the weights, resamples, locks the whole group and checks it again before executing. Each node can run at most once per batch for each card count. Keep the intent, evidence and result.
 
-### 限时等待与提前准备
+### Bounded waits and early preparation
 
-在原 `gpu-llm` 命令追加 `--wait-seconds 90` 可让调用进程限时复查。默认 0，最多 180 秒。只有同一编号明确返回等待、未发许可且未提交时，才按 5、10、20、40、60 秒间隔继续复查。包含首次在内最多六次，下一轮超出预算就提前返回，已开始的核验或运行按自身时限结束。每轮重读审核表、授权有效期和本地意图。查询、异常、已有投递、执行失败和未启动回执均立即结束循环。`admission_checks` 表示本次检查次数。此选项与 `--status` 互斥，不开启后台服务。
+**Wait before dispatch.** Append `--wait-seconds 90` to the original `gpu-llm` command. The default is 0 and the maximum is 180 seconds. The caller rechecks only after an explicit waiting response with no permit and no submission for that ID. Intervals are 5, 10, 20, 40 and 60 seconds, for at most six checks including the first. The caller returns early if the next interval exceeds the budget. Checks and runs already underway have their own deadlines.
 
-在已审核的单条任务声明中加入 `"queue_seconds":5` 即可启用。可选范围为 1 至 15 整秒，缺省时沿用原先无卡不投递的行为。没有空闲整组时，仅可选择主存预算充足、具备足够数量合适设备的已核验节点。此时会固定一个执行节点并签发单次许可。在主存中校验权重，不申请显存。准备后在剩余时间内等卡，每隔约半秒复查，候选整组再间隔 250 毫秒复采。准备、等待与执行共用 45 秒上限。等待耗尽会留下 `not_started` 回执，本批次该次投递已经使用，不自动重发。
+Each check rereads the review, authorization expiry and local intent. A query, exception, prior submission, failed execution or `not_started` receipt ends the loop. `admission_checks` counts checks in this invocation. This option is incompatible with `--status` and starts no background service.
 
-短测 `gpu-trial --mode prepare` 会验证同一进程内加载一次、复查复用一次、最后释放。它不向后续命令传递内存。若各候选节点都有同批次、相同权重、目录类别及框架版本的合格记录，最近 5 分钟内的实测准备耗时才可用于排序。至少快 100 毫秒且节约达到 10% 才调整首选顺序。任何一端缺资料时沿用声明顺序。
+**Prepare while waiting on a node.** Include `"queue_seconds":5` in the reviewed job to opt in. Valid values are whole seconds from 1 to 15. Without this field the client waits for a free group before dispatching. With it, a node with sufficient host memory and enough suitable devices can qualify even while the devices are busy. The coordinator binds one node and issues a single-use permit.
 
-### 读取计时
+The node verifies weights in host memory without allocating GPU memory. It checks for a free group roughly every half second within the remaining wait, then samples a candidate group again after 250 ms. Preparation, waiting and execution share a 45-second budget. If time runs out, `not_started` consumes this dispatch in the batch. No automatic retry follows.
 
-若仅 CPU 的 `prepare` 遇到连接拒绝，先用原批次 `status` 对账。存在准备意图或结果时不得重发。只有原本机意图已超过 105 秒、完整清单确认仅有批次与测试记录且尚无任何准备意图时，才可在原命令上明确附加 `--confirm-unstarted-prepare <inventory 摘要>`。入口按原编号再次核对清单，加载前仍需排他新建远端意图。此选项不适用于 GPU 实验。
+**Check reuse and ranking.** `gpu-trial --mode prepare` loads once, rechecks and reuses the data once in the same process, then releases it. Subsequent commands cannot use that memory. Ranking uses measured preparation times from the last 5 minutes only when every candidate has qualifying records for the same batch, weights, directory category and framework version. Changing the preferred order requires a saving of at least 100 ms and 10%. Keep the declared order if any record is missing.
 
-查看回执的 `timings`。按 4 MiB 分块原位读入，最多有一块按序计算 SHA-256，同时读取下一块。校验线程退出后才允许启动子进程。所有毫秒值都来自本节点。
+### Interpret preparation and startup timings
 
-| 字段 | 含义 |
+If a connection is refused during CPU-only `prepare`, reconcile with `status` on the original batch first. Never resubmit if a preparation intent or result exists on the node. Only when the local intent is over 105 seconds old and a complete inventory shows just the batch and test records, with no remote preparation intent, may the operator append `--confirm-unstarted-prepare <inventory-digest>` to the original command. The client checks the inventory again under the same ID. The node must exclusively create a remote intent before loading. This option cannot rerun GPU experiments.
+
+The receipt's `timings` are local to the node. The reader fills the buffer in place in 4 MiB chunks. At most one chunk is hashed in order with SHA-256 while the next is read. The hashing thread must exit before the worker can fork.
+
+| Fields | Interpretation |
 | --- | --- |
-| `prepare_ms`、`cpu_ms` | 处理器准备的墙钟时间与进程 CPU 时间，不含等卡和推理 |
-| `driver_ms`、`inventory_ms`、`header_ms`、`allocation_ms` | 驱动校验、目录检查、文件头及身份核验、分配内存 |
-| `pipeline_ms`、`read_ms`、`hash_ms` | 正文读入与校验总时间、读取时间、哈希墙钟时间。后二者可能重叠，不能相加估算总耗时 |
-| `hash_wait_ms`、`hash_cpu_ms` | 主线程等校验完成的时间、校验线程实际消耗的 CPU 时间 |
-| `thread_rechecks`、`thread_settle_ms` | 线程结束后的额外单线程复查次数与耗时。最多等待 40 次，每次 5 毫秒，仍有多个线程时拒绝继续 |
-| `storage_read_bytes`、`body_bytes` | Linux 进程 I/O 计数增量和权重正文长度。计数不可用时为 null，不能据此直接断定存储介质 |
-| `reuse_ms`、`device_wait_ms` | 分别在 CPU 短测和真实推理流程中记录复查复用、等卡及采样开销 |
+| `prepare_ms`, `cpu_ms` | Handler preparation wall time and process CPU time. Both exclude device waiting and inference. |
+| `driver_ms`, `inventory_ms`, `header_ms`, `allocation_ms` | Driver checks, directory checks, header and identity checks, then host memory allocation. |
+| `pipeline_ms`, `read_ms`, `hash_ms` | Total body read and verification time, read time and hashing wall time. Reads and hashing overlap. Do not add them to estimate elapsed time. |
+| `hash_wait_ms`, `hash_cpu_ms` | Main thread time waiting for verification and CPU time consumed by the hashing thread. |
+| `thread_rechecks`, `thread_settle_ms` | Additional single-thread checks after the thread exits and the time spent on them. After up to 40 waits of 5 ms each, extra threads still present prevent launch. |
+| `storage_read_bytes`, `body_bytes` | Linux process I/O counter delta and weight payload length. A missing counter is `null`. These values cannot identify the storage medium. |
+| `reuse_ms`, `device_wait_ms` | Revalidation and reuse in the CPU trial, and device waiting and sampling in inference, respectively. |
 
-新版 Ouro 执行回执的 `startup_ms` 从节点启动记录开始累计，取首张逻辑卡上的进程与设备事件。相邻时间戳之差才是阶段耗时。旧批次没有这些字段时保留原回执，未测项不能按零计算。双卡逐卡证据见 `status` 的 `proofs` 中的 `steps_ms`。
+Newer Ouro receipts report `startup_ms` as cumulative time from the node's start record, using process and device events from the first logical GPU. **Subtract adjacent timestamps to measure each stage.** Keep older receipts intact and mark absent timings as unmeasured. For two GPUs, inspect each device's `steps_ms` in the `proofs` returned by `status`.
 
-`worker_rss_kib` 是 Linux 子进程峰值驻留内存，可能包含共享的主存页。`torch_peak_bytes` 是按大小排序的逐卡 PyTorch 分配峰值，未包含全部驱动和第三方显存。首次计算耗时包含算子计算和同步，不能直接当作即时编译耗时。没有独立编译证据时，保留禁用 CUDA 磁盘缓存的设置。
-
-| 时间区间 | 解释 |
+| Interval | What it covers |
 | --- | --- |
-| 启动记录至 `import_start` | 许可提交、创建子进程、进程准备及输入复查 |
-| `import_start` 至 `torch_loaded` | 导入 PyTorch 和 functional |
-| `torch_loaded` 至 `driver_verified` | 框架版本与初始化状态核对、初始化驱动、核对设备 UUID |
-| `driver_verified` 至 `cuda_ready` | PyTorch 运行设置、设备能力、显存和分配器限额核验 |
-| `cuda_ready` 至 `weights_ready` | 包含首组复制完成标记 `allocated`。权重复制后按设备同步，双卡存在互相等待 |
-| `weights_ready` 至 `block_entered` | 位置编码、掩码和嵌入计算的准备与提交 |
-| `block_entered` 至 `first_work` | 进入首层到首层结束并同步，含尚未完成的异步工作 |
+| Start record to `import_start` | Commit the permit, fork the worker, prepare the process and recheck inputs. |
+| `import_start` to `torch_loaded` | Import PyTorch and its functional API. |
+| `torch_loaded` to `driver_verified` | Verify the framework version and initialization state, initialize the driver and check device UUIDs. |
+| `driver_verified` to `cuda_ready` | Configure PyTorch and check device capabilities, free memory and allocator limits. |
+| `cuda_ready` to `weights_ready` | Copy weights. `allocated` marks completion of the first group copy. Per-device synchronization can include waiting for the other GPU. |
+| `weights_ready` to `block_entered` | Prepare and submit positional encoding, mask and embedding work. |
+| `block_entered` to `first_work` | Complete the first layer and synchronize, including any outstanding asynchronous work. |
 
-只合并文件中连续、同一目标设备、相对偏移对齐 256 字节的 BF16 张量。每组最多 128 MiB，超过上限的单张量独立传输。各组直接从已校验的主存缓冲区复制到 GPU，再由视图还原各张量。不会额外拼接整份权重。合并减少复制调用次数，效果需结合实际布局、耗时和显存峰值验证。
+`worker_rss_kib` measures peak Linux worker RSS, which can include shared host pages. `torch_peak_bytes` lists the per-device PyTorch allocation peaks sorted by size. Driver and third-party memory can fall outside that accounting. First computation includes kernel execution and synchronization. It cannot isolate JIT compilation. Keep the CUDA disk cache disabled in the absence of separate compilation evidence.
 
-`ouro-next-token` 接受 1 至 32 个已审核的整数 ID，范围为 0 至 49151，返回末位分数最大的 token。其 `result_sha256` 绑定任务与输出 token。上例的固定输入还会比对独立的完整 logits 摘要，成功时 `reference_verified=true`。其他输入无精度基准，返回 `false`。选择 `ouro-forward-check` 时省略 `input_ids`，返回固定输入的 logits 摘要。两者都拒绝额外的路径、代码和命令字段。审核摘要只用于校验内容，不会授予操作权限。
+The copier groups contiguous BF16 tensors for the same device with relative offsets aligned to 256 bytes. Each group is at most 128 MiB. Larger individual tensors travel separately. The worker copies each group directly from the verified host buffer and reconstructs the tensors as views, avoiding a second full copy on the host. Check the actual layout, elapsed time and peak GPU memory to measure the benefit of fewer copy calls.
 
-## 按原操作核对交付
+### Interpret the prediction
 
-在 Windows 统一入口查已登记的 `gpu-llm` 或 `gpu-trial` 操作，保留首选节点、原批次、审核摘要和操作编号。程序从本机意图找出实际执行节点。默认只读本机，加入 `--observe` 只补查该节点的批次目录，不启动、撤销或确认任务。无需重新取得执行许可。历史专用脚本若没有相应的 Bridge 账本，不能凭其输出推定已核验。
+`ouro-next-token` accepts 1 to 32 reviewed integer IDs from 0 through 49151. It selects the highest-scoring token at the final position. `result_sha256` binds the task and the output token. For the fixed example input, the worker also checks an independent digest of the complete final logits and returns `reference_verified=true` on success. Other inputs lack an accuracy reference and return `false`.
+
+For `ouro-forward-check`, omit `input_ids` to get the logits digest for the fixed input. Both jobs reject extra paths, code and command fields. The review digest verifies content. Authorization is separate.
+
+## Reconcile delivery
+
+Use the Windows entry point with a registered `gpu-llm` or `gpu-trial` operation. Keep the preferred node, original batch, review digest and operation ID. The local intent identifies the actual execution node. By default `gpu-completion` reads local state. Add `--observe` to inspect only that node's batch directory. The command cannot launch, revoke or acknowledge a job and needs no new execution permit. Output from a legacy standalone script without a corresponding Bridge ledger is insufficient for verification.
 
 ```powershell
 $original = @('--batch', $batch, '--review-sha256', $review, '--operation-id', $operation)
@@ -85,92 +95,103 @@ python -I -B bridge.py --target $preferred gpu-completion @original
 python -I -B bridge.py --target $preferred gpu-completion @original --observe
 ```
 
-| 字段 | 如何处理 |
+| Field | How to interpret it |
 | --- | --- |
-| `execution` | 读取原许可的确认记录。没有可验证回执时为 `unknown`，使用原操作查询或对账 |
-| `resource_release` | 只有匹配原许可且明确记录 `released=true` 的回执才能证明已释放 |
-| `artifacts` | 仅覆盖指定传输清单。分别报告预期、已收到、已校验、缺少和内容冲突的文件数。没有清单时数量为 `null` |
-| `inventory` | 覆盖整个远端批次。当前读回成功才显示 `complete` 和总量。超时为 `unavailable`，历史核验时间从本机已保存且带 `verified_at` 的同批次状态回执读取，缺失为 `null`。命令本身不保存缓存 |
-| `next_action` | 仅处理缺口。`check_original_inventory` 只补盘点，`check_original_transfer` 查原传输，`resume_original_download` 使用原接收参数续传。冲突时保留原件检查 |
+| `execution` | Checks acknowledgement of the original permit. If there is no verifiable receipt, expect `unknown` and query or reconcile the original operation. |
+| `resource_release` | Requires a receipt matching the original permit with an explicit `released=true`. |
+| `artifacts` | Covers only the selected transfer manifest. Counts expected, received, verified, missing and conflicting files separately. Counts are `null` without a manifest. |
+| `inventory` | Covers the entire remote batch. Only a successful current read returns `complete` and totals. A timeout yields `unavailable`. A prior verification time comes from a locally saved status receipt for the same batch with `verified_at`, or `null` if absent. This command does not cache results. |
+| `next_action` | Address only the gap. `check_original_inventory` repeats the inventory, `check_original_transfer` queries the transfer, and `resume_original_download` resumes with the original arguments. Preserve conflicting originals for inspection. |
 
-例如已经校验 53 个文件，随后握手超时，摘要仍可同时显示 `execution.state=completed`、`resource_release.state=verified`、`artifacts.verified=53`、`inventory.state=unavailable`、`inventory.stage=ssh_banner` 和 `inventory.code=timeout`。对外反馈只摘录必要阶段、错误码和脱敏计数。
+For example, if the SSH handshake times out after 53 files have been verified, the summary can still show `execution.state=completed`, `resource_release.state=verified` and `artifacts.verified=53` alongside `inventory.state=unavailable`, `inventory.stage=ssh_banner` and `inventory.code=timeout`. Share only necessary stages, error codes and redacted counts.
 
-### 显式取回和续传
+### Retrieve and resume a transfer
 
-仅用于实际执行节点已有的已核验 v2 传输。先用该节点的 `transfer-status --transfer-id` 核对原传输，确认清单属于本次任务、来源可信且目的地获准。以下命令使用同一个 `$original`，首次指定白名单下的新目录，父目录须已存在。传输编号与操作的关联由调用方明确指定，文件摘要验证不能证明文件的业务归属。
+Use only a verified v2 transfer that already exists on the execution node. Check `transfer-status --transfer-id` on that node first. Verify that the manifest belongs to this job, that the source is trusted and that the destination is authorized. Reuse `$original` from above. For the first download choose a new directory under an allowlisted path with an existing parent. The caller explicitly associates the transfer with the operation. File digests alone cannot establish that relationship.
 
 ```powershell
 python -I -B bridge.py --target $preferred gpu-receive @original --transfer-id $transfer --manifest-sha256 $manifest --destination $destination
 python -I -B bridge.py --target $preferred gpu-completion @original --transfer-id $transfer --observe
 ```
 
-断线后先核对原传输，再用相同参数调用 `gpu-receive`。每个文件在内存中按块核验，校验整文件后排他写入并读回。中断文件从文件开头重取，已校验文件不重复传。内容冲突时原件保留。版本变更须另行核对新清单、新传输编号和新目录。
+After a disconnect, check the original transfer before calling `gpu-receive` with identical arguments. The receiver verifies chunks in memory, checks the full file, writes it exclusively and reads it back. An interrupted file restarts at byte zero. Verified files are skipped and conflicts preserve the original. For a new version, review a new manifest, transfer ID and directory.
 
-盘点上限为 4096 个文件、单文件 1 MiB、总计 8 MiB，超限返回 `partial/inventory_limit`。按 `use_bounded_transfer` 提示，把获准交付的文件分到独立受限清单中，每个传输编号单独查询。每份最多 1000 个文件、清单 512 KiB、单文件 16 MiB、总计 64 MiB，同时遵守配对原有限额。子集校验不能替代全目录盘点。
+A batch inventory allows 4,096 files, 1 MiB per file and 8 MiB total. Exceeding a limit yields `partial/inventory_limit`. Follow `use_bounded_transfer` by splitting approved files into separate manifests and checking each transfer ID. Each transfer allows at most 1,000 files, a 512 KiB manifest, 16 MiB per file and 64 MiB total, subject to the original pairing limits. Verifying a subset leaves the full inventory outstanding.
 
-## 现场检查
+## Inspect a node
 
-仅在已获准的目标使用。先核对本机配对和任务历史。下例以 `east` 为示例目标。确认目录对应关系后再选 `models` 或 `loop_transformer_model`。检查不接受其他目录或任意路径。
+Check the local pairing and task history before contacting an authorized target. Here `east` is a placeholder. Verify the directory mapping before choosing `models` or `loop_transformer_model`. Other directories and arbitrary paths are rejected.
 
 ```powershell
 python -I -B bridge.py --target east gpu-worker-check
 python -I -B bridge.py --target east gpu-ouro-header --collection models
 ```
 
-两项检查复用[现有维护入口](../src/agent_bridge/scheduler/dispatch.py)的容器摘要、非挂载执行目录、发布清单和文件检查。程序通过固定命令在容器内一次性执行。请求中没有脚本或模型代码。响应丢失时不自动重发。
+Both checks reuse the [maintenance entry point](../src/agent_bridge/scheduler/dispatch.py) to verify the container digest, non-mounted execution directory, release manifest and files. A fixed command runs once inside the container. Requests carry no scripts or model code. A missing reply never triggers automatic resubmission.
 
-| 检查 | 验收内容 | 结果适用范围 |
+| Check | Procedure | Scope of evidence |
 | --- | --- | --- |
-| [gpu-worker-check](../src/agent_bridge/scheduler/worker_check.py) | 顺序创建三个 CPU 子进程。各继承两把匿名内存文件锁。父进程关闭自己的原始描述符后，通过独立描述符确认锁仍被持有。等待对应 PID 退出并重新取得两把锁 | 三次预期退出码依次为 0、17、−14，最后一项为子进程定时器触发 SIGALRM。检查只验证 Linux 机制，不进入业务 Worker |
-| [gpu-ouro-header](../src/agent_bridge/scheduler/ouro_check.py) | 在只读业务挂载中只取 8 字节前缀和最多 128 KiB 头部。核对 BF16、完整名称与形状摘要、偏移、文件长度和目标身份 | `layout_verified=true` 表示张量布局吻合。权重主体仍需在准备阶段完整核验，检查返回 `weights_verified=false` |
+| [gpu-worker-check](../src/agent_bridge/scheduler/worker_check.py) | Start three CPU children in sequence. Each inherits two anonymous memory file locks. After closing its original descriptors, the parent checks the locks through separate descriptors, waits for that PID to exit and reacquires both locks. | Expected exit codes are 0, 17 and −14. The last child receives SIGALRM from its timer. This verifies Linux process behavior only. No business worker runs. |
+| [gpu-ouro-header](../src/agent_bridge/scheduler/ouro_check.py) | Read the 8-byte prefix and up to 128 KiB of header from the read-only data mount. Check BF16, the full digest of names and shapes, offsets, file size and target identity. | `layout_verified=true` confirms the tensor layout. Preparation still has to verify the payload. The check returns `weights_verified=false`. |
 
-CPU 检查每个子进程限单核、1 CPU 秒、128 MiB 地址空间，并设置 3 秒闹钟。用例只读写匿名管道和内存锁。结果给出子进程 CPU 时间之和、单个子进程最高 RSS、三项合计耗时和执行目录所在文件系统可用空间。它们不包含常驻调度器及 SSH 的完整开销。
+Each CPU child gets one core, 1 CPU second, a 128 MiB address space and a 3-second alarm. Tests use only anonymous pipes and in-memory locks. Results report total child CPU time, the highest individual child RSS, elapsed time for all three cases and free space on the execution filesystem. They exclude the full cost of SSH and a resident scheduler.
 
-## 受信宿主怎样接入
+## Integrate a trusted host
 
-参见[运行接口](gpu-runtime.md)与[双节点隔离示例](../tests/test_domain.py)。处理器面向一次固定输入的一卡或同节点双卡前向，采用单进程分层计算。没有远端自动注册或跨主机模型分片。
+See the [runtime interface](gpu-runtime.md) and the [two-node isolated example](../tests/test_domain.py). The handler runs a single-process, layer-partitioned forward pass on one or two GPUs on the same node. There is no automatic remote registration.
 
-1. 维护者提供 `ouro.Pins`。内容为只读权重文件的绝对路径和精确大小、完整权重 SHA-256、事先复核的输出 SHA-256、驱动文件 SHA-256 和 PyTorch 精确版本。输出摘要只覆盖末位 49,152 个连续 FP32 分数的原始字节。分数应使用相同硬件和软件配置建立独立基准。每轮门控值另做有限性检查。
-2. 受信配置将逻辑任务绑定到 `ouro.TASK`、`ouro.versions(pins)`、`ouro.BUDGET`、固定的 `seed=0` 和审核后的 `Registration`。默认固定前向预算为 1 核、4096 MiB 主存、45 秒、每卡至少 8192 MiB 空闲显存。主存为准入预算。子进程为每卡设置 5120 MiB 的 PyTorch 分配器上限，驱动和其他分配不在该上限内。
-3. 由节点提供 `authorize(job)`、`permitted(job)` 和 `headroom(requires)`。授权检查须包括确切任务、环境、设备范围、时限与版本。设备回调每次返回允许使用的已登记 UUID 的 `frozenset`。缺少授权、完整设备组或持久证据目录时，本处理器不准备模型。其他旧处理器仍沿用各自原有约束。
-4. 通过 `ouro.handler(job, policy, pins, authorize, permitted, headroom)` 构造处理器，登记至对应 `LocalNode`。节点使用独立私有证据目录、持久 Gate、受信实时采样、共用设备锁目录和可信时钟界限。只接受当前操作经核验的许可。旧试验登记不随处理器自动迁移。
+1. Supply `ouro.Pins` with the absolute read-only weight path, exact size, full weight SHA-256, independently reviewed output SHA-256, driver file SHA-256 and exact PyTorch version. The output digest covers only the raw bytes of the 49,152 contiguous FP32 scores at the last position. Establish the reference on matching hardware and software. Each loop's gate values also undergo a finiteness check.
+2. Bind the logical job to `ouro.TASK`, `ouro.versions(pins)`, `ouro.BUDGET`, `seed=0` and a reviewed `Registration`. The default fixed-forward budget allows one core, 4,096 MiB of host memory and 45 seconds, and requires at least 8,192 MiB of free memory on each GPU. Host memory is an admission budget. The child limits the PyTorch allocator to 5,120 MiB per device. Driver and other allocations can fall outside that cap.
+3. Provide `authorize(job)`, `permitted(job)` and `headroom(requires)`. Check the exact task, environment, device scope, deadline and versions. The device callback must return a `frozenset` of permitted registered UUIDs each time. This handler requires authorization, a complete device set and a persistent evidence directory before preparing the model. Older handlers retain their own checks.
+4. Register `ouro.handler(job, policy, pins, authorize, permitted, headroom)` on the appropriate `LocalNode`. Give each node a private evidence directory, persistent Gate, trusted live sampling, a shared device lock directory and reliable clock bounds. Accept only a verified permit for the current operation. Earlier trial registrations do not migrate automatically.
 
-## 启动和退出
+## Startup and exit
 
-- [Ouro 处理器](../src/agent_bridge/scheduler/ouro.py)在等卡期核验驱动，检查 safetensors 张量名称、形状和连续偏移，分块读入一份主存副本并计算完整摘要。文件和摘要有变化时终止准备。只使用张量数据。宿主控制缓存 TTL、同时准备的任务数、读带宽及内存余量。
-- [节点调度](../src/agent_bridge/scheduler/runtime.py)选择授权范围内的设备，整组加锁并复查。本次无法取得整组时释放已取的锁。队龄和仍在有效期内的准备结果可用于下一次获准尝试。
-- [Linux 进程适配](../src/agent_bridge/scheduler/linux_worker.py)要求专用、单线程、未初始化 CUDA 的隔离 Python 宿主。父进程应避免继承任何与任务无关的描述符。子进程继承本组设备锁，在导入 PyTorch 前固定可见 UUID、CPU 亲和性和闹钟。随后核对 CUDA 实际枚举的 UUID、顺序、可用显存和 BF16 支持。
-- 单卡执行全部 24 层和 4 轮循环。双卡每轮各算 12 层，前后两段之间和下一轮开始时经主存传递激活，共 7 次。每卡完成首个计算块并同步后才记录首次有效计算。该设计验证分层正确性，尚无吞吐加速结论。
-- 父进程只等待自己创建的 PID。退出码为零时还须核对受限回执、每卡里程碑和任务对应的结果摘要。固定输入另核对参考输出。缺失退出证据或结果不符时保留原尝试待核对。明确非零退出记为失败。设备锁释放且终态证据写入成功后才写退出回执。监督进程异常退出可能只留下起始记录。
-- 运行期间保留本方设备锁。其他用户随后产生负载本身不会触发停止。该锁只对使用同一锁目录的程序有效。当前调用会同步等待该组运行结束。
+1. While waiting for devices, the [Ouro handler](../src/agent_bridge/scheduler/ouro.py) checks the driver and safetensors names, shapes and contiguous offsets. It reads one host copy in chunks and computes the full digest. A file change or digest mismatch stops preparation. The handler uses only tensor data. The host controls cache TTL, concurrent preparations, read bandwidth and memory headroom.
+2. The [node runtime](../src/agent_bridge/scheduler/runtime.py) selects authorized devices, locks the whole group and rechecks it. If it cannot obtain all locks, it releases those acquired. The next authorized attempt can reuse queue age and still-valid preparation.
+3. The [Linux process adapter](../src/agent_bridge/scheduler/linux_worker.py) requires an isolated, dedicated, single-threaded Python host with CUDA uninitialized. Avoid unrelated inherited descriptors. The child inherits the device locks and pins the visible UUIDs, CPU affinity and alarm before importing PyTorch. It verifies actual CUDA device UUIDs and order, available memory and BF16 support.
+4. One GPU runs all 24 layers for 4 loops. Two GPUs each run 12 layers per loop. Activations pass through host memory between halves and into each subsequent loop, for 7 transfers. Each device records first useful work only after completing and synchronizing its first block. This checks partition correctness. A throughput benefit requires separate measurements.
+5. The parent waits only for its own child PID. A zero exit also requires a bounded receipt, per-device milestones and the correct result digest for the task. Fixed inputs require a reference match. Keep the original attempt pending reconciliation if exit evidence is missing or results disagree. A confirmed nonzero exit counts as failure. The exit receipt follows device lock release and successful terminal evidence writes. A supervisor crash can leave only a start record.
 
-## 独立批次的短时验收
+The caller waits synchronously for the group to finish. Locks remain held throughout execution and coordinate only programs that share the lock directory. Later activity by another user alone does not stop the job.
 
-[`gpu-trial`](../src/agent_bridge/scheduler/field.py) 仅供获准的 Windows 维护端使用。每次显式指定已绑定目标、`--batch` 和 `--mode`。批次格式为八位日期、连字符及 1 至 16 位小写字母或数字。程序复核容器、部署清单、非挂载目录和文件身份。每台容器使用独立的 `/root/test_agent/work/bridge-phase9-<批次>`。操作之前应核对两端任务记录、空间、授权与当前分支。
+## Short tests in an isolated batch
 
-| 模式 | 作用 |
+Only authorized Windows maintainers should use [gpu-trial](../src/agent_bridge/scheduler/field.py). Specify a bound target, `--batch` and `--mode` each time. A batch name contains an eight-digit date, a hyphen and 1 to 16 lowercase letters or digits. Each container has a separate `/root/test_agent/work/bridge-phase9-<batch>`. Check both ends' task records, space, authorization and current branch first. The client verifies the container, deployment manifest, non-mounted directory and file identities.
+
+| Mode | Purpose |
 | --- | --- |
-| `plan` | 离线编译固定清单中的模块和合成测试，返回文件数、字节和包摘要。不会安装依赖 |
-| `probe` | 只读检查目录是否存在、解释器、驱动摘要、主存、候选序号及远端时钟区间。该次采样不能用作启动凭据 |
-| `stage` | 先用 `--approve-sha256` 核对包摘要。仅对新目录写入白名单代码与清单，并读回整包。已有目录不会覆盖 |
-| `tests` | 在独立目录执行一次固定的 Linux 隔离用例。单核，禁用外部进程、网络和 CUDA。模型和设备用合成夹具 |
-| `knowledge` | 按私有审核表调用已安装的共享读取程序，核对来源和完整修订。仅在按目标授权安装读取时使用。随任务交付的知识输入仍走本目标原有通道 |
-| `cpu` | 在真实 Linux 子进程内计算固定校验值，使用模拟设备、实际文件锁和执行账本。设备里程碑为合成事件 |
-| `prepare` | 仅做登记的 Ouro 主存准备，单核、4 GiB 地址空间、45 秒，禁止 CUDA、网络和子进程。单次完整读取权重，核验内容、张量布局和启动前复查。每节点需要独立操作号和 `prepare-review.json` 的审核摘要。结果未知查原批次 `status` 中的 `prepare`，禁止重跑 |
-| `ouro` | 在满足条件的唯一节点启动一次单卡或同节点双卡固定前向。按 `--cards` 选择 1 或 2，缺少整组时不发许可 |
-| `status` | 按原批次和包摘要只读核对清单、文件总量、许可消费、退出码和各卡时间线。读回上限 4096 个文件和 8 MiB，超限停止核对。缺终态时标记待核验 |
-| `reconcile` | 按实际执行目标、原操作编号与审核摘要查询原 Gate。核对终态后补记缺少的本机确认，不启动实验 |
+| `plan` | Compile the fixed module list and synthetic tests offline. Return file count, bytes and package digest without installing dependencies. |
+| `probe` | Inspect directory existence, interpreter, driver digest, host memory, candidate indices and remote clock interval read-only. This sample cannot authorize a launch. |
+| `stage` | Check the package digest with `--approve-sha256`. Write only allowlisted code and a manifest into a new directory and read back the whole package. Existing directories remain untouched. |
+| `tests` | Run the fixed isolated Linux suite once on one core. External processes, network and CUDA are disabled. Models and devices are synthetic. |
+| `knowledge` | Call the installed shared reader according to the private review and verify source and full revision. Use only where installation and reads were approved for that target. Task-specific knowledge inputs still use the target's existing channel. |
+| `cpu` | Compute a fixed checksum in a real Linux child using simulated devices, real file locks and the execution ledger. Device milestones are synthetic. |
+| `prepare` | Prepare the registered Ouro weights in host memory only. Use one core, a 4 GiB address space and 45 seconds without CUDA, networking or subprocesses. Read the full weights once and verify content, tensor layout and pre-launch rechecks. Each node requires a separate operation ID and `prepare-review.json` digest. For an unknown result inspect `prepare` in the original batch's `status`. Never rerun it blindly. |
+| `ouro` | Run one fixed forward pass on one eligible node with `--cards` set to 1 or 2. A missing group prevents permit issuance. |
+| `status` | Use the original batch and package digest to check the manifest, file totals, permit consumption, exit code and per-device timelines read-only. Stop at the 4,096-file or 8 MiB limit. Missing terminal evidence requires reconciliation. |
+| `reconcile` | Query the original Gate on the actual execution target with the original operation ID and review digest. Record a missing local acknowledgement only after verifying the terminal result. No experiment starts. |
 
-除 `plan` 和 `probe` 外均需指定包摘要。维护者在本机私有 `.local/scheduler/phase9-<批次>/review.json` 中固定批次、包摘要、最晚时间、按目标登记的驱动与模型目录类别、框架版本、完整权重与参考输出摘要，以及获准的共享程序和条目修订。知识读取、投递与对账均需 `--review-sha256`，对应 `attempts.checksum` 对此对象规范编码后的摘要。摘要用于核对内容。授权来自本次明确委托与维护端身份。审核表、真实回执和现场材料只留在私有目录。
+All modes except `plan` and `probe` need the package digest. Operators pin the batch, package digest, deadline, per-target driver and model directory category, framework version, full weight and reference output digests, and permitted shared programs and entry revisions in the private local `.local/scheduler/phase9-<batch>/review.json`. Knowledge reads, dispatch and reconciliation require `--review-sha256`, the digest of the canonical object from `attempts.checksum`. Authorization comes from the explicit request and operator identity. Keep reviews, real receipts and site evidence private.
 
-**投递与恢复。** `gpu-trial` 先用 `--target` 指定首选节点，可用一次 `--also-target` 纳入另一节点。每个逻辑任务用新 UUID 作为 `--operation-id`。两端通过同一版测试后，维护端并发核验，在已返回的合格整组间比较准备耗时，资料不足时按声明顺序选择。没有候选时返回等待状态并结束，没有后台轮询。许可落盘后只投递一次。结果未知时先查原批次，再向原执行目标按原号对账。禁止切换目标、改号重发或仅依据超时推定失败。
+### Dispatch and recovery
 
-仅 `cpu_checks` 显式登记的独立合成验收按节点分开记账。真实任务继续共用跨节点去重。旧验收如因相同参数在签发前冲突，`--recover-unissued-cpu` 仅允许原编号、原端点、原审核范围，要求旧许可属于另一节点已完成且已释放的合成验收、本操作没有签发记录、目标批次没有执行痕迹。任何证据不完整时停止。
+Specify the preferred `--target` and optionally one `--also-target`. Use a new UUID as `--operation-id` for each new logical task. After both nodes pass tests on the same version, the operator client checks them concurrently. It compares preparation estimates for eligible groups that have replied and falls back to declared order when data is incomplete. No candidate yields a waiting state and ends the command. There is no background polling.
 
-[节点程序](../src/agent_bridge/scheduler/trial_node.py) 使用当前请求往返时间估计协调机减节点时钟的区间，再留出 200 毫秒余量。估计依赖短时间内时钟稳定，无法校正跨机时间跳变。节点检查本地时钟变化、许可上下界和剩余预算。准备完成后在节点内双采样，复用正式池唯一并发槽位和已有设备锁，在批次内为全部 UUID 加锁并复查。CPU 准备耗时从 45 秒的子进程预算中扣除。权重读取阻塞、通信及收尾可能延长维护命令的总时间。
+After persisting a permit, dispatch only once. On uncertainty inspect the original batch first, then reconcile the original ID on the execution node. Never change targets, resubmit with a new ID or infer failure from a timeout alone.
 
-**时间口径。** `prepared_ms` 包括节点端准备和前置检查。进度事件从整组复查后写入的启动意图起算，含初始化、首次分配、权重就绪、首次有效计算、退出和批次锁释放。其他进程的启动先后无法由本方时间线单独证明。短时入口没有跨请求常驻权重缓存，也没有自动接管普通队列。队龄、退避和多轮调度见[运行接口](gpu-runtime.md)。
+Only independent synthetic checks explicitly registered in `cpu_checks` have per-node accounting. Real jobs still share cross-node deduplication. For an older synthetic check blocked before issuance by identical parameters, `--recover-unissued-cpu` requires the original ID, endpoint and review scope. The old permit must belong to a completed and released synthetic check on another node. This operation must have no issuance record and the target batch must have no execution evidence. Stop if any evidence is incomplete.
 
-## 验证边界
+### Clocks and evidence
 
-Windows 运行 `python -I -B tests/run.py`，使用[子进程回执夹具](../tests/test_linux_worker.py)、[合成张量与分段计算](../tests/test_ouro.py)、[维护入口回执](../tests/test_worker_check.py)和[文件头校验](../tests/test_ouro_check.py)。这些测试不会连接节点或运行 CUDA。生产接入仍需单独验收真实 Worker、卡间数据一致性、设备与进程资源上限、断线恢复和长期运行成本。
+The [node program](../src/agent_bridge/scheduler/trial_node.py) bounds the coordinator clock minus the node clock using the current request round trip and adds a 200 ms margin. This assumes short-term clock stability and cannot correct clock jumps between hosts. The node checks local clock changes, both permit bounds and remaining time.
+
+After preparation the node takes two samples, uses the regular pool's single concurrency slot and existing device locks, then locks and rechecks every UUID within the batch. CPU preparation reduces the 45-second child budget. Blocking reads, communication and closeout can extend the overall maintenance command.
+
+`prepared_ms` includes node preparation and preliminary checks. The progress timeline starts at the launch intent recorded after the group recheck and covers initialization, first allocation, weights ready, first useful computation, exit and batch lock release. This timeline alone cannot establish when an external process started. The short trial keeps no weight cache across requests and never takes over the regular queue. See the [runtime guide](gpu-runtime.md) for queue age, backoff and repeated scheduling.
+
+## Verification scope
+
+Run `python -I -B tests/run.py` on Windows. The suite exercises [child receipts](../tests/test_linux_worker.py), [synthetic tensors and partitioned computation](../tests/test_ouro.py), [maintenance receipts](../tests/test_worker_check.py) and [header checks](../tests/test_ouro_check.py) without connecting to nodes or running CUDA.
+
+Production acceptance still requires real workers, cross-device consistency, process and device resource limits, disconnect recovery and long-term overhead measurements. The custom Ouro handler cannot establish native vLLM or SGLang behavior, KV cache placement or SSD performance.

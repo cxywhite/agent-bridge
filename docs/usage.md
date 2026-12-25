@@ -1,41 +1,44 @@
-# 命令指南
+# Command guide
 
-源码入口为 `python -I -B bridge.py --target demo <动作>`。目标必须由本机配对指定。先执行 `check`。除检查和帮助外的命令可能建立连接或写入回执，仅在任务已获授权后调用。
+Start with `python -I -B bridge.py --target demo check`. Replace `demo` with a registered local pairing and append the action after the target. Help and `check` run offline. Other commands may connect or record receipts. Use them only for authorized work.
 
-| 作用 | 已注册 v2 配对 | Linux 通讯录 | Linux 独立邮箱 | Linux 反向委托 |
+| Action | Registered v2 | Linux directory | Linux mailbox | Linux reverse |
 | --- | --- | --- | --- | --- |
-| 本机核验 | check | check | check | check |
-| 能力 | capabilities 在线握手 | capabilities 本地说明 | capabilities 本地说明 | capabilities 本地说明 |
-| 查询 | status、tasks、query | status、tasks | status | peer-query |
-| 提交 | ask、continue-task | ask，须有已登记的任务 | ask，显式 conversation | peer-plan 后按原编号 peer-send |
-| 等待 | wait | wait | wait | peer-wait |
-| 文件 | upload、transfer-status、resume-transfer、publish-result、link-artifact、download | plan-transfer、transfer-status、resume-transfer | 同通讯录 | 另走已授权的数据连接 |
+| Local check | check | check | check | check |
+| Capabilities | capabilities (online handshake) | capabilities (local) | capabilities (local) | capabilities (local) |
+| Query | status, tasks, query | status, tasks | status | peer-query |
+| Submit | ask, continue-task | ask with a registered task | ask with explicit conversation | peer-plan, then peer-send with the plan ID |
+| Wait | wait | wait | wait | peer-wait |
+| Files | upload, transfer-status, resume-transfer, publish-result, link-artifact, download | plan-transfer, transfer-status, resume-transfer | Same as directory | Separate authorized data channel |
 
-## 消息
+## Messages
 
-v2 可用 `ask --context sample --project demo --task summary --task-file examples/task.json`。上下文是当前聊天的稳定标识，示例值仅用于说明。继续已结束的任务用 `continue-task --from-operation <原编号> --text <增量>`。新指令使用新操作编号。结果不明时用 `query --operation-id <原编号>` 或 `wait --operation-id <原编号>`。
+**v2.** Try `ask --context sample --project demo --task summary --task-file examples/task.json`. Use a stable identifier for the current chat in place of `sample`. Continue a finished task with `continue-task --from-operation <original-id> --text <update>`. Each new instruction gets a new operation ID. If the outcome is uncertain, use `query --operation-id <original-id>` or `wait --operation-id <original-id>`.
 
-Linux 通讯录通过已登记的项目与任务名称选择会话。原生文本任务用 `ask --context <聊天> --project <项目> --task <任务> --text <指令> --operation-id <新UUID>`。独立邮箱另需 `--conversation <原会话UUID>`。仅创建全新任务时才分配新的会话 UUID。邮箱返回的 request_id 与用于客户端去重的 operation-id 是两个值，等待请用 `wait --operation-id <request_id>`。通讯录使用返回的 operation_id。原生客户端输出保留原样。上下文不明或任务未注册时，先核对原通讯录。
+**Native Linux.** Use `ask --context <chat> --project <project> --task <task> --text <instruction> --operation-id <new-uuid>`. The directory selects the registered project and task. Check the original directory if the context is unclear or the task is unregistered. Native client output is preserved.
 
-反向委托使用该后端原有的合同文件格式。先用 `peer-plan --context <聊天> --task-file <原生合同文件>`，核对新计划后，才用 `peer-send --context <聊天> --operation-id <计划编号>`。peer-query 与 peer-wait 使用同样参数。只接受本入口登记的反向计划，历史操作仍通过原工具对账。接收方的领取与执行另行授权。
+- Directory callers wait on the returned `operation_id`.
+- Independent mailboxes also need `--conversation <conversation-uuid>`. Allocate a conversation UUID only for a new task. The mailbox returns a `request_id` distinct from the client deduplication ID. Use `wait --operation-id <request_id>`.
 
-### 按当前聊天找回任务
+**Reverse delegation.** Use the backend's native contract format with `peer-plan --context <chat> --task-file <native-contract>`. Review the plan before `peer-send --context <chat> --operation-id <plan-id>`. Use the same arguments for `peer-query` and `peer-wait`. Only plans registered through this entry point are accepted. Reconcile historical operations with their original tool. The receiver needs separate permission to claim and execute work.
 
-Windows 兼容入口和通用 v2 的 `tasks` 可组合使用 `--context`、`--project`、`--task`。所有给出的条件都要精确匹配，区分大小写。筛选后只返回操作编号和状态，包含匹配的续聊。无参数时保留原列表。无匹配返回 `[]`，查询失败返回非零退出码。Linux 原生通讯录不支持这些筛选参数。
+### Find tasks for the current chat
+
+Windows compatibility and generic v2 clients support any combination of `tasks --context`, `--project` and `--task`. All supplied filters match exactly and are case-sensitive. Filtered results include matching follow-ups and contain only operation IDs and statuses. With no filters the original list is preserved. No match returns `[]`. A failed query exits nonzero. The native Linux directory has no such filters.
 
 ```powershell
-if ([string]::IsNullOrWhiteSpace($env:CODEX_THREAD_ID)) { throw '需要独立聊天标识' }
+if ([string]::IsNullOrWhiteSpace($env:CODEX_THREAD_ID)) { throw 'A distinct chat ID is required' }
 $json = python -I -B bridge.py --target demo tasks --context $env:CODEX_THREAD_ID --project demo --task report
-if ($LASTEXITCODE -ne 0) { throw '历史查询失败' }
+if ($LASTEXITCODE -ne 0) { throw 'Task history query failed' }
 $rows = ($json -join "`n") | ConvertFrom-Json -NoEnumerate
 $rows | Select-Object operation_id, status
 ```
 
-顶层是数组，直接遍历 `$rows`。有多条记录时按原编号核对，避免把最后一条自动当作要继续的任务。
+Iterate over the top-level array `$rows` directly. If several operations match, check their IDs before continuing. The last row may belong to a different instruction.
 
-### 怎样判断本次等待是否结束
+### Interpret a wait
 
-通用 v2 和 Windows 兼容入口的 `wait` 在原状态旁增加 `wait` 对象。退出码 0 表示本次调用成功。下面的例子表示本轮等待已到期，最后一条事件仍是 `running`。
+Generic v2 and Windows compatibility clients add a `wait` object alongside the original status. Exit code 0 means the query succeeded. Here the wait expired while the latest known state was still `running`.
 
 ```json
 {
@@ -52,15 +55,15 @@ $rows | Select-Object operation_id, status
 }
 ```
 
-- `source=broker` 使用助手的单调时钟。`connected` 表示返回时的连接状态，`event_advanced` 比较本次等待首尾的原操作事件序号。没有可靠依据时为 `null`。连接心跳无法证明任务有进展。
-- 旧助手没有等待信息时，`source=client_elapsed` 按客户端总耗时标注，可能包含启动耗时。非终态且客户端耗尽等待预算时为 `true`，无法判定时为 `null`。原事件的 `at` 和 `seq` 保持不变。Linux 独立通讯录、邮箱和反向委托仍使用各自的原生格式。
-- `terminal=true` 表示当前等待停止。`agent_completed` 只表示 Agent 回合结束，还要核对任务结果与产物。`execution_unknown` 表示执行结果不明，保留原编号对账，禁止重新投递。等待超时不会改变任务状态、取消或重发任务。
+- `source=broker` uses the broker's monotonic clock. `connected` reflects the connection at return. `event_advanced` compares the operation sequence at the beginning and end of this wait. Unknown observations are `null`. A heartbeat alone gives no evidence of task progress.
+- With older brokers, `source=client_elapsed` may include startup time. For a nonterminal operation, `timed_out` is true if the client exhausted its budget and null if undetermined. The original `at` and `seq` fields remain unchanged. Native directory, mailbox and reverse clients retain their formats.
+- `terminal=true` ends this wait. For `agent_completed`, inspect the task and artifacts separately. For `execution_unknown`, retain the original ID and reconcile. A timeout never cancels, changes or resubmits a task.
 
-### Windows 下读取业务结果
+### Read task results on Windows
 
-已登记观察器的配对可以在新文本任务上加 `--checks config,shard`，在原编号的 `wait` 上加 `--observe-progress`。先判断 `wait.terminal`，再看 `task_result.state`、`check_result.incomplete` 和 `task_result.checks`。连接状态、阶段时间与结果来源见[旧配对上的逐项检查与进度](observation.md#旧配对上的逐项检查与进度)。
+If an observer is registered, add `--checks config,shard` to a new text task and `--observe-progress` to a wait on the original ID. Inspect `wait.terminal`, `task_result.state`, `check_result.incomplete` and `task_result.checks`. See [legacy checks and progress](observation.md#checks-and-progress-on-legacy-pairings).
 
-适用于 PowerShell 7 和带 `task_result` 的 Windows 兼容回执。先看回合状态，再读 `task_result.state` 和 `task_result.summary`，用 `task_state` 交叉核对。仅旧回执缺少结构化结果时尝试解析字符串 `answer`。纯文本、结构异常或状态冲突时保留原回复。本例离线运行，不发送请求。
+This offline PowerShell 7 example reads the turn status, extracts `task_result.state` and `task_result.summary`, and cross-checks `task_state`. Only legacy receipts without a structured result fall back to parsing `answer`. Keep the original reply for plain text, malformed records or conflicting states.
 
 ```powershell
 function Read-BridgeTaskReceipt($Receipt) {
@@ -96,83 +99,89 @@ function Read-BridgeTaskReceipt($Receipt) {
     }
 }
 $examples = @(
-    '{"status":"agent_completed","task_state":"completed","task_result":{"state":"completed","summary":"已生成报告","artifact_candidates":["demo.txt"],"evidence":"agent_reported","verified":false}}'
-    '{"status":"agent_completed","answer":"{\"state\":\"input_required\",\"summary\":\"请指定数据集\",\"artifactPaths\":[]}"}'
-    '{"status":"agent_completed","answer":"纯文本回复"}'
+    '{"status":"agent_completed","task_state":"completed","task_result":{"state":"completed","summary":"Report created","artifact_candidates":["demo.txt"],"evidence":"agent_reported","verified":false}}'
+    '{"status":"agent_completed","answer":"{\"state\":\"input_required\",\"summary\":\"Specify a dataset\",\"artifactPaths\":[]}"}'
+    '{"status":"agent_completed","answer":"Plain text reply"}'
 )
 $examples | ForEach-Object { Read-BridgeTaskReceipt ($_ | ConvertFrom-Json) } |
     Select-Object Turn, State, Summary, Candidates, VerifiedFiles
 ```
 
-三条回合都已回复，业务状态依次为 `completed`、`input_required`、`unclassified`。真实使用时将成功调用 `wait` 返回的 JSON 解析后传入函数。保留原回执供本地核对，避免输出敏感正文。`evidence=agent_reported` 和 `verified=false` 表示产物仅由 Agent 报告，`VerifiedFiles` 只从另行核验的传输回执填充。此函数不下载文件、不重发任务。
+All three turns returned. Their task states are `completed`, `input_required` and `unclassified`. For live use, pass parsed JSON from a successful `wait`. Keep private replies local. `evidence=agent_reported` and `verified=false` identify reported candidates. Populate `VerifiedFiles` only from independently verified transfer receipts. The function neither downloads files nor resubmits work.
 
-### 怎样读错误回执
+### Read error receipts
 
-统一 CLI 保留 `error`，补充 `code`、`stage`、`submission_state` 和 `next_action`。例如本机配对文件访问受限时，可见 `permission_denied`、`local_binding`、`not_submitted` 和 `check_local_access`。旧客户端只报告 `PermissionError` 时，阶段为 `unknown`。本机 `check` 通过只能确认绑定。
+The CLI retains `error` and adds `code`, `stage`, `submission_state` and `next_action`. A local binding access failure may return `permission_denied`, `local_binding`, `not_submitted` and `check_local_access`. An older client reporting only `PermissionError` leaves the stage unknown.
 
-| 阶段 | 核对范围 |
+| Stage | What to inspect |
 | --- | --- |
-| `local_binding`、`local_input` | 本机绑定与输入文件 |
-| `adapter_start`、`broker_ipc` | 兼容程序启动、本地助手与 IPC |
-| `transport`、`remote_policy` | 传输结果、远端已明确的策略拒绝 |
-| `unknown` | 信息不足，避免猜测具体权限或自动更换通道 |
+| `local_binding`, `local_input` | Local binding and input files |
+| `adapter_start`, `broker_ipc` | Adapter startup, broker and local IPC |
+| `transport`, `remote_policy` | Transport outcome or an explicit remote policy rejection |
+| `unknown` | Evidence is incomplete. Avoid guessing permissions or changing channels. |
 
-`submission_state` 描述本次命令的投递情况。只读命令为 `not_submitted`，不影响原任务的执行状态。提交结果为 `unknown` 或 `submitted` 时先按原编号核对。只有已有记录或客户端回执明确带有有效编号时才附上对应编号。适配器错误采用受限字段，无法识别的错误文字不透传。诊断不触发重发、提权或另开远端会话。
+`submission_state` applies to this invocation. Read-only calls report `not_submitted` and leave earlier operations intact. Reconcile `unknown` or `submitted` using the original ID. IDs are included only when supported by records or explicit valid receipts. Adapter diagnostics filter unknown text and never escalate privileges, open another agent conversation or resend work.
 
-消息能力与 GPU 观察入口分别核对。可先用 [gpu-preflight](gpu-runtime.md#只读发现资源查询能力) 离线检查登记。
+Check GPU observation separately with offline [gpu-preflight](gpu-runtime.md#discover-observation-capabilities).
 
-## 文件
+## Files
 
-v2 使用 `upload --source <已授权路径>`，已核验的结果使用 `download --transfer-id <编号> --destination <新目录>`。Linux 增量通道用 `plan-transfer --source <绝对目录> --label <名称>` 生成计划。审阅源目录和计划后，使用 `resume-transfer --transfer-id <32位十六进制原编号>` 显式启动或续传，每次只发起一次尝试。用 `transfer-status --transfer-id <编号>` 查本机状态，原生增量通道支持追加 `--remote` 核对接收端。通用 v2 与原生增量通道的传输编号不能互换。
+Use `upload --source <approved-path>` for v2 and `download --transfer-id <id> --destination <new-directory>` for a verified result. For Linux incremental transfers, run `plan-transfer --source <absolute-directory> --label <name>`. Review the source and plan, then explicitly start or continue once with `resume-transfer --transfer-id <original-32-hex-id>`. Check local status with `transfer-status --transfer-id <id>` and add `--remote` for the native receiver. Native and v2 transfer IDs are incompatible.
 
-现有配对使用部署目录的 bridge.py，不传 --state。作为独立安装包运行的 agent-bridge 只处理已预配的通用 v2 运行目录，须显式指定绝对 --state。不要用它打开旧客户端的在线状态。
+Existing pairings use the deployed `bridge.py` without `--state`. The installed `agent-bridge` command requires an absolute `--state` pointing to a separately provisioned generic v2 runtime. Keep legacy live state with its original client.
 
+### Track and resume an upload
 
-### 上传进度与原编号核对
-
-Windows 配对和通用 v2 的上传、续传、远端状态查询均可加 `--progress`。Windows 仍核验配对客户端、目标和数据通道身份，使用本项目的 v2 实现和原账本。不加参数时仍走原兼容客户端。Linux 原生增量通道不支持此选项。
+Windows pairings and generic v2 support `--progress` for upload, resume and remote status. Windows checks the pinned client, target and data identity, then uses the project's v2 implementation and original ledger. Without this flag Windows retains its compatibility client. Native Linux incremental transfers do not support this flag.
 
 ~~~powershell
 python -I -B $bridge --target $target upload --source $approvedSource --transfer-id $id --progress
 ~~~
 
-每个目标独立保存一个规范 UUID。上传和续传的中间进度以 JSON 行写到 stderr，最多每秒一条，在阶段切换或收到确认时更新。最终 stdout 仍是单个 JSON 对象。只在隔离测试中使用 `--pause-after-chunks 2` 主动暂停。超时或失败后先核对原编号和清单。
+Save a separate canonical UUID for each target. Intermediate JSON lines go to stderr at most once per second on phase changes or acknowledgments. Final stdout contains one JSON object. Use `--pause-after-chunks 2` only in isolated tests. On failure or timeout query the original ID and compare the manifest.
 
 ~~~powershell
 python -I -B $bridge --target $target transfer-status --transfer-id $id --progress
 ~~~
 
-只有返回 `receiving`、清单匹配、源未变且原发送进程已退出时，才显式执行 `resume-transfer --transfer-id $id --progress`。已验证的传输无需续传。带进度的查询需要原上传计划，其他来源的传输沿用原查询。
+Run `resume-transfer --transfer-id $id --progress` only after a `receiving` response, matching manifest, unchanged source and confirmed sender exit. A verified transfer needs no resume. Progress queries require the original upload plan. Use the original status command for other sources.
 
-- `progress.sent_bytes` 统计本次交给数据管道的载荷。`confirmed_bytes` 为整份清单的远端确认量，`new_confirmed_bytes` 只计本次逐块确认。全部字节已确认仍须等 `verified` 最终回读回执。
-- 查询失败检查退出码和 stderr。缓存带 `cached`、`stale`、`confirmed_at` 和 `age_seconds`。每个编号的本地进度记录上限为 512 KiB，满后保留旧记录。续传始终重新向远端核对偏移。
-- `seconds` 分列准备计划、连接、清单握手、源校验、分块传输及等待确认、提交、查询和回执阶段。`elapsed_seconds` 统计本次尝试，`effective_Bps` 按本次确认字节除以传输及等待确认时间。`checkpoint_gap_seconds` 包含人工等待。旧接收端无法独立计量回读时间或断线时长，这两项为 null。
+| Field | Meaning |
+| --- | --- |
+| `progress.sent_bytes` | Payload handed to the local pipe in this attempt |
+| `confirmed_bytes` / `new_confirmed_bytes` | Remote total across the manifest / newly acknowledged chunks in bytes |
+| `cached`, `stale`, `confirmed_at`, `age_seconds` | Last confirmation and freshness. Check exit status and stderr on failure. |
+| `seconds` | Planning, connection, manifest handshake, source checks, transfer with acknowledgments, commit, status and receipt |
+| `elapsed_seconds` / `effective_Bps` | Total attempt time / newly confirmed bytes divided by transfer and acknowledgment time |
+| `checkpoint_gap_seconds` | Time between checkpoints, including human delays |
 
-### 环境预检
+Wait for the final `verified` readback even after all bytes are acknowledged. The local progress log stops appending at 512 KiB per ID. Resume always checks remote offsets again. Older receivers cannot measure readback or disconnect duration separately, so both values are null.
 
-在已审核部署的 Windows 配对上按需运行以下只读命令。目标和批次取自本机验收记录。
+## Check a Python environment
+
+For an approved Windows pairing use the target and batch from the local acceptance record.
 
 ~~~powershell
 python -I -B $bridge --target $target env-preflight --batch $batch --interpreter system
 python -I -B $bridge --target $target env-preflight --batch $batch --interpreter empty --details
 ~~~
 
-仅检查系统 Python 或批次内已核验的空环境。对照 [Doc-to-LoRA 固定锁文件](https://github.com/SakanaAI/doc-to-lora/blob/baa85db4d5df9b29d618af432d6ebf28b3ad5a29/uv.lock) 中 Linux Python 3.10 及以上的四个固定版本，默认显示差异。`unknown` 需要复核。元数据一致不能证明可推理。空环境仅用于验证隔离，已有安装内容时拒绝执行该入口。
+The read-only probe examines system Python or the verified empty environment in the batch. It checks four pinned packages for Linux Python 3.10+ against the [Doc-to-LoRA lockfile](https://github.com/SakanaAI/doc-to-lora/blob/baa85db4d5df9b29d618af432d6ebf28b3ad5a29/uv.lock). Differences appear by default. Review `unknown` manually. Metadata alone cannot establish inference readiness. The empty-environment check refuses an environment containing installed packages.
 
-`creation` 分列工作区新建、符号链接、venv 和 ensurepip。模块可发现性不保证可执行。未登记的业务权限保持 unknown，先核对是否有部分目录，再由独立获准的维护端接手。预检不会创建、修补或清理环境。
+`creation` separates workspace creation, symlinks, `venv` and `ensurepip`. A discoverable module may still fail at runtime. Unregistered permissions remain unknown. Check for partial directories before requesting separately authorized maintenance. The probe never creates, repairs or cleans environments.
 
-### Windows 维护连接
+## Windows maintenance connections
 
-只有部署方核验并启用的两条共享入口路由使用本策略。正常使用无需增加参数。握手按本机共享锁排队，收到就绪信号即释放锁。只读请求在发送前遇到 MaxStartups、早期握手关闭或代理转发失败时，最多退避重连一次。写入使用独立连接，结果未知时查原编号。
+Two reviewed routes sharing an entry point can opt into a local handshake lock. Normal calls need no extra flag. The lock is released at the ready signal. Before sending a read-only request, the client can back off and reconnect once for MaxStartups, early handshake closure or proxy forwarding failure. Writes get independent connections. Reconcile uncertain outcomes by original ID.
 
-同一 CLI 调用内，同一目标、容器绑定、程序摘要和预算模式的只读查询可复用 SSH。每次仍复查容器并执行独立检查。每条连接最多 16 次读取，空闲 8 秒或年龄达到 60 秒后不再复用，CLI 退出即关闭。原有消息助手和文件通道保持原状。
+One CLI invocation can reuse a read-only SSH session for the same target, container binding, program digest and budget mode. Each read independently checks the container. Reuse stops at 16 reads, 8 seconds idle or 60 seconds of age. Sessions close at CLI exit. Message brokers and file channels keep their original behavior.
 
-在已登记的环境预检命令末尾加 `--verify-reuse` 可连读两次。检查 `first_transport` 和 `transport` 的 `attempts`、`reused`、`gate_ms`、`handshake_ms`、`request_ms`。遇到 MaxStartups，`failure_hop` 表示直连、跳板、目标或未知。完整查询耗时包含排队。只有客户端确认采样请求尚未发送时，才从发送前的本机时间开始计算样本年龄，等待其他节点仍计入年龄。
+Add `--verify-reuse` to a registered environment check to read twice. Compare `attempts`, `reused`, `gate_ms`, `handshake_ms` and `request_ms` under `first_transport` and `transport`. For MaxStartups, `failure_hop` can identify a direct connection, gateway, destination or unknown hop. Total query time includes queuing. A locally established pre-send timestamp may exclude handshake delay from sample age. Waiting for peers still counts.
 
-维护命令可在子命令之前加 `--ssh-mode original` 单次使用旧通道。维护人员可在已审核路由上用 `--ssh-mode trial` 试用候选。只读预检失败不能推断空闲或获得执行许可。不要因切换通道而重复投递。
+Place `--ssh-mode original` before a maintenance subcommand for a one-call fallback. Operators can use `--ssh-mode trial` on reviewed routes. A failed preflight grants no execution rights or evidence of availability. Changing routes must never duplicate a submission.
 
-## 端点配置与端口冲突
+## Endpoints and port conflicts
 
-路由标签只选择本机已登记的配对，不从消息或工作目录猜测端点。公共客户端不要求固定应用端口。部署方应优先使用 SSH 标准输入输出和本机 IPC，避免为每个用户开放 TCP 监听。
+Labels select registered local pairings. Never infer endpoints from messages or working directories. The client needs no fixed application port. Prefer SSH standard streams and local IPC.
 
-采用 TCP 接收服务时，将端口放在部署方私有路由和服务配置中，并为每个用户或实例分配独立端点。启动前只读检查端口是否仍由预期服务持有。若端口已被其他程序占用，保持原状态并报告，不能自动抢占、杀死占用者或切换到未经登记的端口。换端口需要同步更新接收端、发起端、认证绑定和回退记录，再做一次完整核验。
+For TCP receivers, keep ports in private service and route configurations. Assign distinct endpoints per user or instance. Check ownership before startup. On conflict, preserve the listener and report it. Never seize a port, terminate another process or silently switch endpoints. A port change requires coordinated receiver, client, authentication and rollback updates followed by full verification.

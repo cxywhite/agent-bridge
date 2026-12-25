@@ -1,12 +1,12 @@
-# 单节点远端执行试点
+# Single-node remote execution pilot
 
-[规划和许可](gpu-planning.md)之后，使用 `gpu-execute` 显式投递一项已核准的任务。使用 `gpu-execution-status` 按原编号从节点恢复结果。该路径由 Windows 维护端按需连接 Linux 容器，使用已认证的 SSH 与固定容器摘要，不依赖模型或常驻接收服务。没有新增端口、后台队列、自动重发或自动改派。
+After [planning and authorization](gpu-planning.md), use `gpu-execute` to submit one approved job and `gpu-execution-status` to recover its result by original ID. A Windows maintenance client connects on demand to a Linux container over authenticated SSH and checks a pinned container digest. This path requires no model, persistent receiver, additional port or background queue. It never automatically resends or reassigns a job.
 
-**本页的 `--pilot` 路径只登记了固定的 CPU 验收程序。** 查询真实卡请使用[独立 GPU Pool 入口](gpu-live.md)。 试点使用模拟显卡、真实的 Linux 文件锁和有资源上限的子进程。可验证执行协议、锁冲突和恢复流程。真实 GPU 任务仍走已有受控流程，试点不预留或使用任何真实设备。
+**The `--pilot` route registers only a fixed CPU verification program.** It uses a synthetic device, real Linux file locks and a resource-limited child. Test the execution protocol, lock contention and recovery here. The pilot never reserves or uses real GPUs. Use the [live pool](gpu-live.md) for real device queries and the approved execution path for GPU work.
 
-## 命令
+## Commands
 
-下面使用示例目标 `east`。替换成已单独部署的目标。先核对配对、历史任务及本轮的具体授权。前四步分别查看计划、登记许可、投递一次、查询执行结果。最后一条仅核对本机许可。不要把一整段当作可反复执行的脚本。
+Replace `east` with a separately provisioned target. Check the pairing, task history and current approval. The commands preview a plan, record a permit, submit once, query execution and inspect the local permit, respectively. Run each step deliberately. Never replay the block as a script.
 
 ```text
 python -I -B bridge.py --target east gpu-plan --pilot --queue job.json --snapshot synthetic.json
@@ -16,42 +16,42 @@ python -I -B bridge.py --target east gpu-execution-status --pilot --operation-id
 python -I -B bridge.py --target east gpu-permit-status --pilot --operation-id OP_UUID
 ```
 
-所有步骤使用同一个编号和同一份任务声明。仅在审阅过计划及原授权后才可使用对应的 `approve_sha256`。操作编号、版本、预算、目标、执行代次和授权截止时间均受核验。许可的启动窗口最长 90 秒，取快照、资源和授权期限的最小值。节点在加锁后再次检查启动窗口，并要求剩余授权时间足够覆盖整个预算。时钟偏差可能缩短可用窗口。已进入投递流程后，任何超时、过期或异常都只查原编号。
+Use one ID and one job declaration throughout. Use `approve_sha256` only after reviewing the plan and original approval. The system verifies the ID, versions, budget, target, generation and deadline. The start window ends at the earliest snapshot, resource or authorization expiry and lasts at most 90 seconds. After locking, the node rechecks the window and requires enough authorization time for the full budget. Clock skew can shorten it. Once submission begins, reconcile every timeout, expiry or error by original ID.
 
-### 固定验收任务
+### Fixed test job
 
-按 [v2 声明格式](gpu-planning.md)准备单节点队列。仅用独立的合成快照，观察器标签与本机已登记端点一致，使用 `pilot.CARD` 模拟一张空闲卡。
+Prepare a single-node [v2 queue](gpu-planning.md) and an independent synthetic snapshot. Match the observer label to the registered endpoint. Represent one idle device with `pilot.CARD`.
 
-| 项 | 试点取值 |
+| Field | Required value |
 | --- | --- |
-| 任务 | `bridge-cpu-proof` |
-| 版本 | `code=proof-1`、`dataset=synthetic-1`、`environment=python3`、`model=none` |
-| 参数 | `seed` 为 0 到 2147483647 的整数，`case` 为 0、1 或 2。重复编号使用独立的 `repeat` 字段 |
-| 预算 | 模拟显存 1 MiB、1 个 CPU 核、128 MiB 地址空间、2 秒墙钟时间 |
-| 固定处理器 | 0 计算确定性摘要，两端独立复算。1 以 17 退出。2 触发子进程自身的 2 秒闹钟并报告 124 |
-| 锁范围 | 每个试点一个并发槽位和一个模拟设备 UUID。锁只协调共用同一私有锁目录的进程 |
+| Task | `bridge-cpu-proof` |
+| Versions | `code=proof-1`, `dataset=synthetic-1`, `environment=python3`, `model=none` |
+| Parameters | Integer `seed` from 0 to 2147483647 and `case` in 0, 1 or 2. Supply `repeat` separately. |
+| Budget | 1 MiB synthetic VRAM, one CPU core, 128 MiB address space and 2 seconds wall time |
+| Handler | Case 0 computes a deterministic digest independently checked at both ends. Case 1 exits with 17. Case 2 triggers the child's two-second alarm and reports 124. |
+| Locks | One concurrent slot and one synthetic UUID per pilot. Only processes sharing the private lock directory cooperate. |
 
-## 许可与准入
+## Permit and admission
 
-1. 发起端依据原配对检查绑定。使用 `--pilot` 时，登记、执行和查询只用私有的 `gpu-pilot` 账本，原有 `gpu-intents` 和 v1 委托保持独立。试点账本包含 `permits-v2`、`executions` 及 `endpoints`。没有注册的目标会停止。
-2. [投递端](../src/agent_bridge/scheduler/dispatch.py)核对许可、审核摘要、任务、端点和容器身份。网络提交前排他写入投递意图。只允许静态维护入口，任务数据仅通过标准输入发送。不得把维护 SSH 交给业务 Agent。
-3. 受信入口检查目录归属、挂载、文件身份及发布清单。节点依据本地登记的任务、版本、参数范围、授权窗口和固定预算独立裁决。审核摘要用于比对，调用方身份来自受信维护通道。请求不能携带命令、脚本、环境变量或任意执行路径。
-4. [节点监督器](../src/agent_bridge/scheduler/execution.py)先独占操作编号和实验指纹，再取得 CPU 与内存预算对应的槽位，借助 [Pool](../src/agent_bridge/scheduler/pool.py) 对设备先查、加锁、再查。启动前再次核对容量、期限并落盘启动记录。不同编号也不能重复执行同一实验。
-5. [试点子进程](../src/agent_bridge/scheduler/pilot.py)仅运行内置函数，继承锁并设置 CPU 亲和性、地址空间、CPU 时间及闹钟上限。监督器等待该子进程退出，记录退出证据与终态回执，再释放锁。文件仍在不代表锁被持有。退出码与摘要均通过验证后，Windows 才保存终态回执。
+1. Verify the original pairing. `--pilot` uses a private `gpu-pilot` ledger for registration, execution and queries. Its `permits-v2`, `executions` and `endpoints` are separate from `gpu-intents` and v1 delegation. Stop on an unregistered target.
+2. The [dispatcher](../src/agent_bridge/scheduler/dispatch.py) verifies permit, review digest, task, endpoint and container identity. It exclusively records intent before network submission. Only the static maintenance entry is allowed. Job data travels on stdin. Keep maintenance SSH outside the task agent's authority.
+3. The trusted entry checks ownership, mounts, file identity and the release manifest. The node independently applies registered tasks, versions, parameter ranges, authorization window and fixed budget. The digest checks content. The maintenance channel identifies the caller. Requests cannot supply commands, scripts, environment variables or arbitrary paths.
+4. The [supervisor](../src/agent_bridge/scheduler/execution.py) exclusively claims the operation ID and experiment fingerprint, acquires a CPU/memory slot and uses the [pool](../src/agent_bridge/scheduler/pool.py) to inspect, lock and recheck the device. It verifies capacity and expiry again and persists a start record before launch. Changing the ID cannot duplicate the experiment.
+5. The [child](../src/agent_bridge/scheduler/pilot.py) runs only built-in functions. It inherits locks and limits CPU affinity, address space, CPU time and wall time. The supervisor waits for exit, records evidence and a terminal receipt, then releases locks. A remaining lock file cannot establish ownership. Windows saves a terminal receipt only after exit code and digest verification.
 
-## 异常恢复
+## Recovery
 
-| 状态或现象 | 处理 |
+| Observation | Action |
 | --- | --- |
-| `recorded`、`expired` | 本机许可状态。出现 `execution_intent` 后，使用执行查询确认节点结果。过期仍能查已登记的结果 |
-| `in_progress` | 原编号仍持锁，稍后查询同一编号 |
-| `not_started` | 节点拒绝启动。检查过期、重复实验、槽位、设备和容量原因。该编号的拒绝回执已经固定 |
-| `completed` | 核对原编号、实验、节点、许可、设备、退出码和结果摘要 |
-| `failed`、`timeout` | 保留退出证据和原编号，禁止自动换节点补跑 |
-| 丢失回复 | 查询原编号，远端已有终态时补记本机回执。已落盘的本机回执只能校验，不能改写 |
-| 只有退出证据 | 节点核验原请求、实验归属、启动及退出证据，从中返回同一结果。查询不补写远端文件 |
-| `execution_unknown`、证据冲突或不全 | 冻结该任务。缺少启动或退出证明时不猜测结果，不删除锁、改许可或自动重跑 |
+| `recorded` or `expired` | Local permit state. Once `execution_intent` exists, query the node. Recorded outcomes remain queryable after expiry. |
+| `in_progress` | The original ID still holds the lock. Query it later. |
+| `not_started` | Review expiry, duplicate experiment, slot, device and capacity checks. This refusal is final for this ID. |
+| `completed` | Check ID, experiment, node, permit, device, exit code and result digest. |
+| `failed` or `timeout` | Keep exit evidence and original ID. Never automatically rerun elsewhere. |
+| Missing reply | Query the original ID. Record a recovered terminal result locally. Existing receipts can only be verified. |
+| Only exit evidence | The node reconstructs the result from the original request, ownership, start and exit evidence without writing remote files. |
+| `execution_unknown`, conflicting or incomplete evidence | Freeze the task. Never infer the outcome, remove locks, alter permits or rerun automatically. |
 
-部署材料、端点身份、编号和回执仅留在私有区。节点只接受固定处理器，不能将此次验收推广到业务模型、真实 GPU 隔离、跨节点事务或断电恢复。将来接入真实工作负载时，需要单独登记可执行版本、设备、配额、隔离方案和结果校验器，并验证与既有任务池共用的锁和实验归属。
+Keep deployment materials, endpoint identities, IDs and receipts private. Pilot evidence covers the fixed handler only. Real models, GPU isolation, cross-node transactions and power-loss recovery need independent verification. Register executable versions, devices, quotas, isolation and result validators for new workloads. Verify shared locks and ownership with existing pools.
 
-[离线回归](../tests/test_execution.py)覆盖错配、并发争用、过期、重复投递、异常退出和回执恢复。使用 `python -I -B tests/run.py`，不连接远端。
+[Offline tests](../tests/test_execution.py) cover mismatches, contention, expiry, duplicate delivery, abnormal exits and receipt recovery. Run `python -I -B tests/run.py`.

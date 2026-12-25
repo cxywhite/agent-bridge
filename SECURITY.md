@@ -1,6 +1,15 @@
-# 安全边界
+# Security boundaries
 
-- 私有路由表与它所指的运行目录必须由可信维护者控制。权限、连接和白名单仍由原客户端及接收端执行。不得从消息或工作目录自动发现新的可执行程序。
-- 现场路由、认证、个人目录、会话、消息、审计、部署快照和测试样本不随源码发布。不要把共享目录作为运行目录。Linux 通用客户端要求当前用户独占的状态目录。
-- 消息和文件使用独立通道。文件校验回执与 Agent 自报结果分开。收到未知结果时停止新提交，按原编号确认。不同后端不能接续彼此的操作。
-- 部署和回退均保留旧版本与新增事件。不得并行启动两个写入同一状态的助手。发现摘要变化先核对来源，禁止自动刷新绑定。
+## Pairings and state
+
+Trusted operators must control the private route table and the runtime directories it references. Existing clients and receivers enforce permissions, connection policy and path allowlists. Never discover executables from a message or the working directory.
+
+Keep live routes, credentials, personal paths, conversations, messages, audit records, deployment snapshots and test fixtures out of source releases. Use a private runtime directory. The generic Linux client requires exclusive access by the current user.
+
+## Delivery and recovery
+
+Messages and files use separate channels. Verify file receipts independently of the agent's report. If an outcome is unknown, stop new submissions and reconcile the original ID on the same backend. Operations cannot continue across backends.
+
+Preserve previous versions and all new events during upgrades and rollbacks. Only one broker may write to a given state directory. Investigate digest changes before proceeding. Never refresh bindings automatically.
+
+Keep sensitive security reports off public issue trackers. Contact the maintainer privately and omit credentials and raw logs.
