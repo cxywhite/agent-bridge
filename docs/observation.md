@@ -17,6 +17,19 @@ python -I -B bridge.py --target 152 gpu-preflight --also-target 153 --observe --
 
 这类单次采样只提供资源事实，候选组数量仍为 null。实际多卡准入继续走已授权执行器的整组复查。gpu-inspect 的 sample_age_upper_ms 从客户端发起本次查询起算，fresh_for_decision 超过五秒即为 false。gpu-preflight 汇总时还会计入等待其他节点的时间。sampled_clock=node 和 valid_clock=client 明确采样与有效期所属的时钟，不能直接比较两台机器的绝对时间。连接关闭、超时和明确的保护拒绝保留受控原因码，未知错误不转发原始异常文本。
 
+### 新节点先接入只读观测
+
+维护端可为一个已配对目标单独登记 `inspection_only` 端点，绑定固定容器、独立观测目录、源码清单、批次与摘要。部署目录仅含检查模块及依赖，按需调用，不启动常驻进程。日常查询先离线核对目标，获得观测授权后再加 `--observe`。
+
+```powershell
+python -I -B bridge.py --target demo gpu-preflight
+python -I -B bridge.py --target demo gpu-preflight --observe
+```
+
+离线结果为 `reason=inspection_only_endpoint` 和 `query=gpu-inspect` 时，在线查询自动使用该节点已登记的只读批次。显式提供的批次、摘要必须与登记一致。多个目标有不同批次时不要把某个节点的摘要套用到整组。查询模型仍用上方显式指定批次和摘要的 `gpu-inspect`，只读核验登记的挂载。
+
+检查 `gpu.state`、`gpu.reason`、`resources.admission.state` 和时效。只读端点还返回 `gpu.device_view`，分别列出控制设备和编号 0 至 31 内可见的字符设备数量。只查文件类型，无法核实时为 null。设备文件存在不能证明驱动可通信，`driver_unavailable` 也不能单独证明宿主驱动损坏。即使驱动可用、预算已核实，`candidates` 和 `group_available` 仍为 null，`can_submit` 为 false。只读端点拒绝试验、权重准备、执行和快照替代。启用模型执行需另行验收模型兼容性、资源预算、整组复查及许可对账。
+
 | 结果 | 应用范围 |
 | --- | --- |
 | gpu | 固定 nvidia-smi 查询，五秒时限、stdout 和 stderr 各 64 KiB 上限。明确返回驱动失败、权限阻止、超时或不可核验。设备标识脱敏，不输出其他用户进程信息 |
@@ -31,6 +44,12 @@ python -I -B bridge.py --target 152 gpu-preflight --also-target 153 --observe --
 节点内 `inventory.Loader` 绑定准备记录、目录、节点、容器、挂载及版本。加载前复读配置和索引，核对清单中的分片属性。分片逐个打开，读前、读后检查文件描述符和原路径的设备、文件号、大小与修改时间。Linux 还检查变更时间。Windows 的路径与句柄可能返回含义不同的 ctime，因此不比较该字段。缓存进入启动流程时再次检查元数据。复核失败会释放缓存并在消费许可前返回 `not_started`。
 
 `gpu-inspect` 的 `model.loader` 只验证打开与复核，读取量计入上述预算。登记的 Ouro 处理器会在正常准备时边读入主存边计算完整摘要，原有张量布局检查继续有效。单独验证该步骤用 [CPU 主存准备模式](gpu-worker.md#独立批次的短时验收)。新增模型仍需登记自己的格式校验、版本和执行器。
+
+### 独立的 CPU 算子验证
+
+[cpu_check](../src/agent_bridge/scheduler/cpu_check.py) 供已获准的隔离短测使用。它不注册执行端点，也不在日常 `gpu-inspect` 中导入 PyTorch。维护端先核对容器、挂载、资源、框架版本和 Qwen3.5-9B 的配置、索引、所有文件头，再用绑定的 Loader 读取四行 BF16 嵌入，共 32 KiB。复查文件身份后可以复用进程内数据。
+
+测试用 PyTorch 在 CPU 上执行嵌入查找和无权重 RMS 归一化，独立标量计算核对 16,384 个结果。通过仅代表这些行可读取、这些 CPU 算子在指定版本下符合参考结果。整份权重、完整架构、GPU 推理及 vLLM 兼容性需要单独验证。动态库占用的虚拟地址空间与实际驻留内存分别记录，不能根据映射大小推算主存余量。
 
 ### 容器内存准入
 

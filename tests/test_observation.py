@@ -89,6 +89,8 @@ class ResourceTests(TestCase):
         self.assertEqual(facts['cpu']['available_cores'], 1.5)
         self.assertTrue(resources.admits(dict(memory_mib=64), facts))
         self.assertFalse(resources.admits(dict(memory_mib=256), facts))
+        facts["memory"]["high_remaining_bytes"] = 1
+        self.assertFalse(resources.admits(dict(memory_mib=64), facts))
 
     def test_missing_max_and_expiry_are_distinct(self):
         files = resource_files()

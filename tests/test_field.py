@@ -14,6 +14,28 @@ from test_runtime import NodeFixture
 
 
 class FieldTests(TestCase):
+    def test_fresh_verified_profile_only_and_idle_first(self):
+        proof = dict(state="completed", weights_verified=True, rechecked=True, collection="models",
+                     torch="test", sha256="m", timings=dict(prepare_ms=500), observed_at=100)
+        sample = dict(slot=True,eligible=[0],possible_cards=2,clock_ms=100500,
+                      admission=dict(state="verified",ouro=True))
+        def cost(row):
+            return field.preparation_cost(row, sample, dict(model="m",torch="test"), "models")
+        self.assertEqual(cost(proof), 500)
+        for bad in (dict(observed_at=101),dict(observed_at=-200),dict(sha256="changed"),
+                    dict(rechecked=False),dict(collection="other"),dict(timings=dict(prepare_ms=True))):
+            self.assertIsNone(cost(dict(proof,**bad)))
+        east = dict(sample, prepare_ms=2000)
+        west = dict(sample, prepare_ms=500, admission=sample["admission"].copy())
+        self.assertEqual(field.select([east,west], "ouro", 1), 1)
+        self.assertEqual(field.select([east,sample], "ouro", 1), 0)
+        self.assertEqual(field.select([east,dict(west,prepare_ms=1900)], "ouro", 1), 0)
+        self.assertEqual(field.select([east,dict(west,eligible=[])], "ouro", 1, 5), 0)
+        self.assertIsNone(field.select([east,west], "ouro", 2))
+        self.assertEqual(field.select([east,west], "ouro", 2, 5), 1)
+        field.expire_budget(west)
+        self.assertEqual(field.select([east,west], "ouro", 2, 5), 0)
+
     def test_inspection_nonce_and_client_age_are_checked(self):
         binding=(dict(target='east',node='a'),'container')
         def exchange(cfg,cid,verb,packet):
@@ -90,6 +112,27 @@ class FieldTests(TestCase):
             call.assert_called_once()
             self.assertEqual(call.call_args.args[2],"prepare")
         self.assertNotIn("handler.run",field.PREPARE)
+        args.confirm_unstarted_prepare = "b"*64
+        current = dict(state="verified", inventory="b"*64, proofs={}, tests=dict(state="passed"),
+                       records=["bundle.json","tests.json"])
+        with patch.object(field,"request") as call:
+            with self.assertRaisesRegex(Fault,"not_proven_unstarted"):
+                field.prepare_only(args,self.registry,self.east)
+            call.assert_not_called()
+        import time
+        with patch.object(field.time,"time",return_value=time.time()+120):
+            for change in (dict(prepare=dict(state="incomplete")),dict(inventory="f"*64),
+                           dict(records=["bundle.json","prepare.json"]),dict(state="partial")):
+                with patch.object(field,"request",return_value=dict(current,**change)) as call:
+                    with self.assertRaisesRegex(Fault,"not_proven_unstarted"):
+                        field.prepare_only(args,self.registry,self.east)
+                    self.assertEqual([c.args[2] for c in call.call_args_list],["status"])
+            outcome = dict(state="waiting_for_capacity",operation_id=args.operation_id,
+                           review=args.review_sha256,gpu_started=False,inference=False)
+            with patch.object(field,"request",side_effect=[current,outcome]) as call:
+                self.assertEqual(field.prepare_only(args,self.registry,self.east),outcome)
+                self.assertEqual([c.args[2] for c in call.call_args_list],["status","prepare"])
+                self.assertEqual(call.call_args.kwargs["operation_id"],args.operation_id)
 
     def test_read_only_ssh_failures_are_classified_without_replaying_writes(self):
         binding = (dict(target="east", node="a", alias="demo", release="demo", manifest="b"*64,
@@ -115,10 +158,14 @@ class FieldTests(TestCase):
             return maintenance.invoke('test', 'b'*64, 'pass', b'PRIVATE', timeout=15,
                                       readonly=readonly, with_budget=True)
         with patch.object(maintenance.time,'sleep') as backoff, \
+             patch.object(maintenance.time,'monotonic',side_effect=[100,100.5,102]), \
              patch.object(dispatch.subprocess,'run',side_effect=[closed,success]) as ssh:
             self.assertEqual(run(True), (b'{}','ssh_banner_closed'))
             self.assertEqual(ssh.call_count,2)
-            self.assertEqual(ssh.call_args_list[0],ssh.call_args_list[1])
+            first, second = ssh.call_args_list
+            self.assertEqual(first.args,second.args)
+            self.assertEqual(first.kwargs["timeout"],15)
+            self.assertEqual(second.kwargs,dict(first.kwargs,timeout=13))
             self.assertNotIn('PRIVATE',str(ssh.call_args.args[0]))
             backoff.assert_called_once()
         with patch.object(dispatch.subprocess,'run',return_value=closed) as ssh, self.assertRaises(Fault):
@@ -222,6 +269,7 @@ class FieldTests(TestCase):
                       profile=dict(model="c"*64, logits="d"*64, torch="trial"), until=2**40)
         if declaration is not None:
             review["jobs"] = {args.operation_id: declaration}
+            review["nodes"].update({t:cfg for t in declaration["targets"]})
         if cpu_only:
             review["cpu_checks"] = {args.operation_id: "east"}
         args.review_sha256 = attempts.checksum(review)
@@ -230,9 +278,11 @@ class FieldTests(TestCase):
         new_json(root / "review.json", review)
         self.east, self.west = (dict(target="east", node="a"), "x"), (dict(target="west", node="b"), "y")
         self.calls = []
+        self.by_target = {}
         def invoke(binding, batch, mode, **data):
             self.calls.append(mode)
             target = binding[0]["target"]
+            self.by_target.setdefault(target, []).append(mode)
             if mode == "status":
                 return dict(state="verified", tests=dict(state="passed"))
             if mode == "probe":
@@ -255,6 +305,121 @@ class FieldTests(TestCase):
         return cli.parser().parse_args(["--target", "east", "gpu-llm", "--batch", self.args.batch,
                                        "--operation-id", self.args.operation_id,
                                        "--review-sha256", self.args.review_sha256, *extra])
+
+    def test_bounded_wait_never_retries_uncertain_or_submitted_work(self):
+        self.coordinator()
+        args = self.llm_args("--wait-seconds", "180")
+        waiting = dict(operation_id=args.operation_id, query_only=False, state="waiting_for_gpu",
+                       submitted=False, permit_issued=False)
+        for change in (dict(query_only=True),dict(permit_issued=True),dict(submitted=True),
+                       dict(state="reconcile"),dict(state="not_started"),dict(operation_id="other")):
+            with patch.object(field, "llm_once", return_value=dict(waiting, **change)) as single:
+                self.assertEqual(field.llm(args,None,None,None)["admission_checks"],1)
+                single.assert_called_once()
+        with patch.object(field.time,"sleep") as sleep, \
+                patch.object(field,"llm_once",side_effect=[waiting,waiting,Fault("lost_receipt")]) as call:
+            with self.assertRaisesRegex(Fault,"lost_receipt"):
+                field.llm(args,None,None,None)
+            self.assertEqual(call.call_count,3)
+            self.assertEqual([c.args[0] for c in sleep.call_args_list],[5,10])
+        with patch.object(field.time,"sleep"), patch.object(field,"llm_once",return_value=waiting):
+            self.assertEqual(field.llm(args,None,None,None)["admission_checks"],6)
+        with self.assertRaises(Fault):
+            field.llm(self.llm_args("--wait-seconds","181"),None,None,None)
+
+    def test_queued_llm_binds_window_only_with_capacity(self):
+        invoke = self.coordinator("ouro", dict(task="ouro-forward-check", model="Ouro-1.4B",
+                                               cards=2, targets=["east", "west"],queue_seconds=5))
+        def exchange(binding,batch,mode,**data):
+            if mode == "launch":
+                self.assertEqual(data["spec"]["queue_seconds"],5)
+                ticket = data["ticket"]
+                receipt = dict(ticket=ticket, state="not_started", reason="device", released=True)
+                return dict(state="not_started",receipt=receipt,operation_id=self.args.operation_id)
+            row = invoke(binding,batch,mode,**data)
+            if mode == "probe":
+                row.update(eligible=[],possible_cards=2)
+            return row
+        with patch.object(field,"connect",side_effect=[self.east,self.west]), \
+                patch.object(field,"request",side_effect=exchange), \
+                patch.object(field,"bundle",return_value=({},self.args.approve_sha256)):
+            row = gpu.run(self.llm_args(),self.registry,None,None)
+        self.assertEqual((row["target"],row["state"],row["automatic_retry"]), ("east","not_started",False))
+
+    def test_four_way_slow_peer_does_not_block_launch_and_age_survives_wait(self):
+        from threading import Event
+        targets = ["east", "west", "north", "south"]
+        invoke = self.coordinator("ouro", dict(task="ouro-forward-check", model="Ouro-1.4B",
+                                               cards=2, targets=targets))
+        ready, release, finished = Event(), Event(), Event()
+        def connect(args, registry, route, parser, name):
+            return dict(target=name, node=name), name
+        def exchange(binding, batch, mode, **data):
+            target = binding[1]
+            if ready.is_set() and target == "east" and mode == "status":
+                try:
+                    self.assertTrue(release.wait(3))
+                    raise Fault("timeout")
+                finally:
+                    finished.set()
+            if mode == "launch":
+                self.assertEqual(target, "west")
+                self.assertFalse(finished.is_set())
+                release.set()
+            row = invoke(binding,batch,mode,**data)
+            if mode == "probe" and not ready.is_set():
+                row["eligible"] = [0]
+            return row
+        with patch.object(field,"connect",side_effect=connect), patch.object(field,"request",side_effect=exchange), \
+                patch.object(field,"bundle",return_value=({},self.args.approve_sha256)):
+            first = gpu.run(self.llm_args(),self.registry,None,None)
+            self.assertEqual(first["state"], "waiting_for_gpu")
+            before = list(self.calls)
+            status = gpu.run(self.llm_args("--status"),self.registry,None,None)
+            self.assertEqual(status["state"], "queued")
+            self.assertEqual(status["queued_at_ns"], first["decision"]["queued_at_ns"])
+            self.assertEqual(before, self.calls)
+            ready.set()
+            with self.assertRaisesRegex(Fault,"lost_receipt"):
+                gpu.run(self.llm_args(),self.registry,None,None)
+            self.assertTrue(finished.wait(2))
+            row = gpu.run(self.llm_args("--status"),self.registry,None,None)
+            self.assertEqual(row["decision"]["queued_at_ns"],first["decision"]["queued_at_ns"])
+            self.assertEqual(row["decision"]["unavailable"], {"east":"deadline"})
+            self.assertEqual(self.calls.count("launch"),1)
+
+    def test_four_simultaneous_ready_choose_one_and_fail_closed_on_identity(self):
+        routes = [(dict(target=t),t) for t in ("a","b","c","d")]
+        def probe(item):
+            return dict(target=item[1], slot=True, admission=dict(state="verified",ouro=True),
+                        eligible=[0,1], ready_until=2**40, prepare_ms=1000 if item[1]=="c" else 3000)
+        rows,_ = field.discover(routes, [], probe, "ouro", 2)
+        self.assertEqual(field.select(rows,"ouro",2), 2)
+        def broken(item):
+            if item[1]=="a":
+                raise Fault("wrong_execution_container")
+            return probe(item)
+        with self.assertRaisesRegex(Fault,"wrong_execution_container"):
+            field.discover(routes, [], broken, "ouro", 2)
+
+    def test_mixed_roles_never_dispatch_to_readers_and_bound_probe_time(self):
+        routes = [(dict(target=t),t) for t in ("east","west")]
+        readers = [(dict(target=t,batch="batch",pin="pin"),t) for t in ("a","b")]
+        def probe(item):
+            self.assertIsNotNone(dispatch.DISCOVERY_DEADLINE.get())
+            if item[1]=="west":
+                raise Fault("timeout")
+            return dict(target="east", slot=True, eligible=[1], ready_until=2**40,
+                        admission=dict(state="verified",ouro=True))
+        def observe(item, batch, mode, **data):
+            self.assertEqual(mode,"observe")
+            return dict(gpu=dict(state="blocked" if item[1]=="b" else "unavailable"))
+        with patch.object(field,"request",side_effect=observe):
+            samples, reports = field.discover(routes, readers, probe, "ouro", 1)
+        self.assertEqual(set(reports),{"a","b"})
+        self.assertEqual(field.select(samples,"ouro",1),0)
+        self.assertIsNone(field.select(samples,"ouro",2))
+        self.assertIsNone(dispatch.DISCOVERY_DEADLINE.get())
 
     def test_llm_lost_reply_reuses_original_owner_without_second_launch(self):
         invoke = self.coordinator("ouro", dict(task="ouro-forward-check", model="Ouro-1.4B",
@@ -341,7 +506,8 @@ class FieldTests(TestCase):
             first = run(self.west)
             self.assertTrue(first["acknowledged"])
             self.assertEqual(first, run(self.west))
-        self.assertEqual(self.calls, ["status", "status", "probe", "probe", "launch", "query", "query"])
+        self.assertEqual(self.by_target, {"east": ["status", "probe"],
+                                          "west": ["status", "probe", "launch", "query", "query"]})
 
     def test_no_issue_on_changed_review(self):
         self.coordinator()
@@ -495,7 +661,29 @@ class FieldTests(TestCase):
 
 
 class FieldEvidenceTests(NodeFixture):
+    def test_startup_report_reads_original_worker_timestamps(self):
+        from agent_bridge.scheduler import linux_worker, ouro
+        gate, evidence = Mock(), Mock()
+        gate.query.return_value = dict(state="completed")
+        ticket = dict(id=1)
+        steps = ("initializing",*linux_worker.STARTUP,"cuda_ready","allocated","weights_ready",
+                 "block_entered","first_work","released")
+        record = {name:[1000+i*200,0,i] for i,name in enumerate(steps)}
+        record.update(exit_code=0,result_sha256="d"*64)
+        evidence.read.return_value = dict(state="recorded", sha256="a"*64, records=dict(card=record),
+            header=dict(ticket=attempts.checksum(ticket),devices=["card"],at=[1000]))
+        result = trial_node.report(gate,dict(task=ouro.TASK,operation_id=self.op),Mock(cards=1),ticket,evidence)
+        self.assertEqual(result["startup_ms"]["torch_loaded"],.4)
+        self.assertEqual(result["startup_ms"]["block_entered"],1.4)
+        self.assertEqual(result["startup_ms"]["first_work"],result["first_work_ms"][0])
+
     def test_actual_gate_and_timeline_require_matching_summary(self):
+        self.check_timeline("cpu")
+
+    def test_model_timeline_rejects_changed_import_measurement(self):
+        self.check_timeline("ouro")
+
+    def check_timeline(self, kind):
         self.register(self.node, self.task, 1)
         gate = self.node.gate
         policy = self.node.handlers[self.op].registration
@@ -506,30 +694,38 @@ class FieldEvidenceTests(NodeFixture):
         def worker(_, devices, trace):
             card = devices[0]["uuid"]
             trace.worker(card, 42, 1)
-            for step in ("cuda_ready", "allocated", "first_work"):
-                trace(card, step)
+            steps = ("cuda_ready", "allocated", "first_work")
+            if kind == "ouro":
+                steps = ("import_start", "torch_loaded", "driver_verified", "cuda_ready",
+                         "allocated", "weights_ready", "block_entered", "first_work")
+            for step in steps:
+                trace.records[trace.keys[card]][step] = trace.stamp()
             trace.records[trace.keys[card]].update(exit_code=0, result_sha256="d"*64)
             return (0,)
         self.worker.side_effect = worker
         self.node.launch(self.task, ticket, group, connected=True)
         row = trial_node.report(gate, self.task, policy, ticket, self.node.evidence)
-        intent = dict(pin="a"*64, ticket=ticket, spec=dict(operation_id=self.op, kind="cpu"))
-        items = {"cpu-1/intent.json": encoded(intent)}
+        intent = dict(pin="a"*64, ticket=ticket, spec=dict(operation_id=self.op, kind=kind))
+        name = kind+"-1"
+        items = {name+"/intent.json": encoded(intent)}
         for part, folder in (("gate", "east"), ("evidence", "west")):
             for entry in (self.root / folder).iterdir():
-                items["cpu-1/"+part+"/"+entry.name] = entry.read_bytes()
+                items[name+"/"+part+"/"+entry.name] = entry.read_bytes()
         ns = dict(json=json, approved=intent["pin"], manifest=dict(target="east"), wire=encoded, sha=digest)
         exec(field.PROOF, ns)
         verify = ns["proof"]
-        self.assertTrue(verify(items, "cpu-1", row)["released"])
+        self.assertTrue(verify(items, name, row)["released"])
+        if kind == "ouro":
+            with self.assertRaises(AssertionError):
+                verify(items,name,dict(row,startup_ms=dict(row["startup_ms"],torch_loaded=123)))
         for change in (dict(elapsed_ms=1), dict(exit_codes=[1]), dict(state="not_started"),
                        dict(operation_id=str(uuid4())), dict(result_sha256="f"*64)):
             with self.assertRaises(AssertionError):
-                verify(items, "cpu-1", dict(row, **change))
+                verify(items, name, dict(row, **change))
         damaged = dict(items)
-        damaged["cpu-1/evidence/000001.begin"] = b"{}"
+        damaged[name+"/evidence/000001.begin"] = b"{}"
         with self.assertRaises(AssertionError):
-            verify(damaged, "cpu-1", row)
+            verify(damaged, name, row)
 
     def test_transient_low_utilization_changes_before_commit(self):
         # An idle looking small allocation alone cannot predict the next observation.

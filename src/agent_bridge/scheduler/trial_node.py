@@ -153,8 +153,16 @@ def report(gate, job, policy, ticket, evidence):
              and len(data["records"]) == policy.cards, "trial_progress_missing")
         start = data["header"]["at"][0]
         records = list(data["records"].values())
+        if any("torch_peak_bytes" in r for r in records):
+            info.update(torch_peak_bytes=sorted(r["torch_peak_bytes"] for r in records),
+                        worker_rss_kib=max(r["worker_rss_kib"] for r in records))
         info.update(evidence=data["sha256"], exit_codes=[r["exit_code"] for r in records],
                     elapsed_ms=max(r["released"][0]-start for r in records)/1000)
+        for record in records:
+            if "import_start" in record:
+                markers = ("initializing", *linux_worker.STARTUP, "cuda_ready", "allocated",
+                           "weights_ready", "block_entered", "first_work")
+                info["startup_ms"] = {k: (record[k][0]-start)/1000 for k in markers if k in record}
         if row["state"] == "completed":
             hashes = {r["result_sha256"] for r in records}
             need(len(hashes) == 1 and all(r["exit_code"] == 0 for r in records), "trial_result_mismatch")
@@ -190,11 +198,37 @@ def existing_locks(stack, base, group):
     return True
 
 
+def await_group(node, job, ticket, cards, seconds, deadline, *, clock=time.monotonic, sleep=time.sleep):
+    """Only poll before consumption. No locks held and no restart after a refusal."""
+    until = min(clock()+seconds, deadline)
+    while node.live_at_node(job, ticket) and clock() < deadline:
+        if not node.ready_for_dispatch(job):
+            return (), "capacity"
+        first = node.eligible(job, node.source())
+        if len(first) >= cards and clock()+.25 < deadline:
+            sleep(.25)
+            sample = node.source()
+            sample["devices"] = [d for d in sample["devices"] if d["uuid"] in first]
+            group = node.choose(job, sample)
+            if group and clock() < deadline and node.live_at_node(job, ticket):
+                return group, sample
+        left = until-clock()
+        if left <= 0:
+            return (), "device"
+        sleep(min(.5, left))
+        if clock() >= until:
+            return (), "device"
+    return (), "expired"
+
+
 def execute(base, root, manifest, spec, job, policy, ticket, gate, evidence, model, supervisor):
     real = model is not None
     op = job["operation_id"]
     clock = bounds(spec["offset"])
     started = time.monotonic()
+    queued = spec.get("queue_seconds", 0)
+    need(type(queued) is int and 0 <= queued <= 15 and (real or not queued), "invalid_prepare_window")
+    timings = {}
     if real:
         import importlib.metadata
         need(valid_mount(model.weights) and importlib.metadata.version("torch") == model.torch_version,
@@ -214,38 +248,41 @@ def execute(base, root, manifest, spec, job, policy, ticket, gate, evidence, mod
 
     if real:
         worker = ouro.handler(job, policy, model, authorize, permit, supervisor.allows,
-                              deadline=started+45, input_ids=spec.get("input_ids"),
+                              deadline=started+45, input_ids=spec.get("input_ids"), timings=timings,
                               scope=lambda: model_scope(model.weights, manifest, supervisor, job["versions"]))
     else:
         worker = linux_worker.handler(job, policy, authorize, permit, lambda _: nullcontext(op),
                                       cpu_eval, digest(encoded([op, 1024*1023//2])))
-    cache = runtime.ReadyCache(1, 4096, 45)
+    cache = runtime.ReadyCache(1, 4096, 30)
     node = runtime.LocalNode(gate, {op: worker}, cache, devices, root / "locks", source, supervisor.allows,
                              node_id=manifest["node"], evidence=evidence, clock_bounds=clock)
 
+    extra = {}
     def refuse(reason):
         gate.refuse(job, policy, ticket, reason)
-        return {}
+        return extra
 
     interval = node.interval()
     if interval and 0 < ticket["issued"]-interval[0] <= 10:
         time.sleep(ticket["issued"]-interval[0])
     if not node.live_at_node(job, ticket):
         return refuse("expired")
-    if real and len(node.eligible(job, source())) < policy.cards:
+    if real and not queued and len(node.eligible(job, source())) < policy.cards:
         return refuse("device")
     try:
         if not node.prepare(job):
             return refuse("capacity")
         prepared_ms = round((time.monotonic()-started)*1000, 3)
-        first = node.eligible(job, source())
         if real:
-            time.sleep(0.25)
-        sample = source()
-        sample["devices"] = [d for d in sample["devices"] if d["uuid"] in first]
-        group = node.choose(job, sample)
+            waiting = time.monotonic()
+            group, sample = await_group(node, job, ticket, policy.cards, queued, started+45)
+            timings["device_wait_ms"] = round((time.monotonic()-waiting)*1000, 3)
+            extra.update(timings=timings, prepared_ms=prepared_ms)
+        else:
+            sample = source()
+            group = node.choose(job, sample)
         if not group:
-            return refuse("device")
+            return refuse(sample if real else "device")
         # The deployed pool takes this same sole slot before any UUID lock. New
         # per-UUID lock files are confined to the batch, including on unused cards.
         slot = execution.locked(base / "state" / "slots" / "0") if real else nullcontext(True)
@@ -255,7 +292,7 @@ def execute(base, root, manifest, spec, job, policy, ticket, gate, evidence, mod
             if real and not existing_locks(stack, base, group):
                 return refuse("device")
             node.launch(job, ticket, group, connected=True)
-        return dict(prepared_ms=prepared_ms,
+        return dict(extra, prepared_ms=prepared_ms,
                     indices=[d["index"] for d in sample["devices"] if d["uuid"] in group])
     finally:
         cache.close()
@@ -275,6 +312,9 @@ def handle(base, folder, manifest, packet, *, supervisor=None):
              'invalid_trial_probe')
         return dict(exists=True, driver=manifest['driver_sha256'], torch=importlib.metadata.version('torch'),
                     slot=(base/'state'/'slots'/'0').is_dir(),
+                    possible_cards=sum(r['reason'] in ('candidate','device_busy','memory_in_use','insufficient_free_memory')
+                                       and r['free_mib']+r['used_mib']>=ouro.BUDGET['min_free_mib']
+                                       for r in sample['devices']),
                     eligible=[r['index'] for r in sample['devices']
                               if r['reason']=='candidate' and r['free_mib']>=ouro.BUDGET['min_free_mib']],
                     admission=admission(supervisor, resources.observe()), clock_ms=time.time_ns()//1000000)
@@ -360,4 +400,8 @@ def handle(base, folder, manifest, packet, *, supervisor=None):
     if mode == "launch":
         planning.persist(folder / (name+".json"), dict(**extra, **{k:v for k,v in row.items()
                                                                   if k != "receipt"}))
+    elif (folder / (name+".json")).is_file():
+        recorded = gpu.load(folder / (name+".json"), 8192)
+        need(all(recorded.get(k) == v for k,v in row.items() if k != "receipt"), "trial_summary_changed")
+        extra = {k:recorded[k] for k in ("timings","prepared_ms","indices") if k in recorded}
     return dict(**row, **extra)

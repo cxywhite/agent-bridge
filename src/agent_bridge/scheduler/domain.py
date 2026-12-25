@@ -5,9 +5,9 @@ import time
 from xml.etree.ElementTree import ParseError
 
 from ..protocol.core import Fault, need
-from . import advisor, attempts, coordinator, progress
+from . import advisor, attempts, coordinator, progress, runtime
 
-NODE_ERRORS = (OSError, ValueError, KeyError, TypeError, Fault, ParseError, subprocess.SubprocessError)
+NODE_ERRORS = (OSError, ValueError, KeyError, TypeError, Fault, ParseError, subprocess.SubprocessError, MemoryError)
 
 
 @dataclass
@@ -43,13 +43,18 @@ class Domain:
     Node interfaces are trusted deployment objects, never built from a queue file.
     A host may feed capacity events or use the finite serve() iterator.
     """
-    def __init__(self, queue, authority, nodes, policies, *, clock=time.time, backfill=None, inbox=None):
+    def __init__(self, queue, authority, nodes, policies, *, clock=time.time, backfill=None, inbox=None,
+                 preparation_sources=None):
         self.inbox = inbox
         self.reconcile_required = set()
         self.root, self.targets = queue.root, queue.targets
         self.identities = dict(queue.nodes)
         self.authority, self.policies = authority, dict(policies)
         self.nodes, self.clock = dict(nodes), clock
+        # Owner-supplied, verified storage groups only. Unknown sources may be shared.
+        self.sources = dict(preparation_sources or {})
+        need(self.sources.keys() <= self.nodes.keys() and all(
+            type(v) is str and 0 < len(v) <= 64 for v in self.sources.values()), "domain_storage_source")
         self.backfill = backfill or Backfill()
         need(set(self.nodes) <= set(self.targets)
              and all(name == node.target and self.identities.get(name) == node.node_id
@@ -102,19 +107,43 @@ class Domain:
             if handler and handler.registration == self.policies[op]:
                 yield target, node
 
-    def prepare(self):
+    def _sweep(self, queue):
+        for node in self.nodes.values():
+            node.cache.sweep(node.capacity)
+            for op in list(node.cache.items):
+                item = queue.jobs.get(op)
+                try:
+                    if (item and not item["deferred"] and item["bound_target"] in (None, node.target)
+                            and node.ready(item["job"])):
+                        continue
+                except NODE_ERRORS:
+                    pass
+                node.cache.release(op)
+
+    def prepare(self, available=()):
         """Run outside the idle notification path, under each node's own host budget."""
         queue = self._load()
         pending = self._jobs(queue)
         ready = []
-        for node in self.nodes.values():
-            node.cache.expire()
+        self._sweep(queue)
+        preferred = set(available)
         for _, _, op, _ in pending:
             item = queue.jobs[op]
-            for target, node in self._options(item):
+            options = dict(self._options(item))
+            estimates = {t: n.cache.estimate(item["job"]) for t,n in options.items()}
+            order = runtime.rank_preparation(list(options), estimates)
+            order.sort(key=lambda t: (t not in preferred, op not in options[t].cache.items))
+            prepared = set()
+            for target in order:
+                node = options[target]
+                source = self.sources.get(target)
+                if prepared and (source is None or None in prepared or source in prepared):
+                    node.cache.release(op)
+                    continue
                 try:
                     if node.prepare(item["job"]):
                         ready.append((op, target))
+                        prepared.add(source)
                 except NODE_ERRORS:
                     continue
         return ready
@@ -155,7 +184,10 @@ class Domain:
             item = queue.jobs[op]
             job = item["job"]
             options = dict(self._options(item))
-            for target, snap in snapshots.items():
+            candidates = [t for t in snapshots if t in options]
+            estimates = {t: options[t].cache.estimate(job) for t in candidates}
+            for target in runtime.rank_preparation(candidates, estimates):
+                snap = snapshots[target]
                 node = options.get(target)
                 try:
                     if node is None:
@@ -176,8 +208,9 @@ class Domain:
         return None
 
     def run_once(self, available):
-        """Choose the first ready target in notification order. Start at most one group."""
+        """Use recent preparation costs to break ties. Start at most one group."""
         queue = self._load()
+        self._sweep(queue)
         pending = self._jobs(queue)
         if not pending:
             return dict(state="waiting")
@@ -233,6 +266,13 @@ class Domain:
         for event, targets in notifications:
             if event == "prepare":
                 yield dict(state="prepared", count=len(self.prepare()))
+            elif event == "queued":
+                targets = tuple(targets)
+                self.prepare(targets)
+                yield self.run_once(targets)
+            elif event == "tick":
+                self._sweep(self._load())
+                yield dict(state="maintained")
             else:
                 need(event == "capacity", "invalid_domain_event")
                 yield self.run_once(targets)

@@ -161,6 +161,11 @@ def admits(request, facts=None, *, maintenance=None, identity=None):
         cpu_limit = min(cpu_limit,maintenance['cpu_cores']) if cpu_limit is not None else maintenance['cpu_cores']
     elif mem['state'] != 'finite':
         return False
+    high = mem.get('high_remaining_bytes')
+    if high is not None:
+        if type(high) is not int or high < 0 or type(available) is not int:
+            return False
+        available = min(available, high)
     values = (available, facts.get('host_available_bytes'), cpu_limit)
     if any(type(v) not in (int, float) or not math.isfinite(v) or v < 0 for v in values):
         return False

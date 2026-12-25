@@ -21,6 +21,15 @@ class Handler:
     recheck: object = None  # optional, validate cached inputs before taking device locks
 
 
+def rank_preparation(targets, estimates):
+    """Keep caller preference unless every option has data and the gain is material."""
+    if len(targets) < 2 or any(estimates.get(t) is None for t in targets):
+        return targets
+    ordered = sorted(targets, key=estimates.get)
+    best, first = estimates[ordered[0]], estimates[targets[0]]
+    return ordered if first-best >= max(100, first*.1) else targets
+
+
 class ReadyCache:
     """Declared CPU/RAM cost stays charged until the cache releases the handle."""
     def __init__(self, cores, mib, ttl, monotonic=time.monotonic):
@@ -29,6 +38,35 @@ class ReadyCache:
         self.ttl = attempts.number(ttl, 1)
         self.now = monotonic
         self.items = {}
+        self.profiles = {}
+        self.hits = self.loads = 0
+
+    def estimate(self, job):
+        key = attempts.checksum([job["task"], job["versions"]])
+        sample = self.profiles.get(key)
+        if sample and 0 <= self.now()-sample[0] < 300:
+            return sample[1]
+
+    def _record(self, job, started, finished):
+        duration = (finished-started)*1000
+        if not 0 < duration <= 300000:
+            return
+        key = attempts.checksum([job["task"], job["versions"]])
+        previous = self.estimate(job)
+        self.profiles.pop(key, None)
+        if len(self.profiles) >= 32:
+            self.profiles.pop(next(iter(self.profiles)))
+        self.profiles[key] = (finished, duration if previous is None else (duration+previous)/2)
+
+    def sweep(self, capacity):
+        self.expire()
+        for op, record in list(self.items.items()):
+            try:
+                ok = capacity(deepcopy(record["requires"])) is True
+            except (OSError, ValueError, Fault):
+                ok = False
+            if not ok:
+                self.release(op)
 
     def release(self, op):
         record = self.items.pop(op, None)
@@ -49,15 +87,30 @@ class ReadyCache:
         self.expire()
         op = job["operation_id"]
         if op in self.items:
-            need(self.items[op]["handler"] is handler, "preparation_changed")
+            record = self.items[op]
+            if record["handler"] is not handler or record["digest"] != attempts.checksum(job):
+                self.release(op)
+                raise Fault("preparation_changed")
+            if handler.recheck is not None:
+                try:
+                    need(handler.recheck(record["value"]) is True, "preparation_changed")
+                except Exception:
+                    self.release(op)
+                    raise
+            self.hits += 1
             return True
         cpu, mem = (job["requires"][k] for k in ("cpu_cores", "memory_mib"))
         if (cpu + sum(r["cpu"] for r in self.items.values()) > self.cores or
                 mem + sum(r["mem"] for r in self.items.values()) > self.mib):
             return False
         with ExitStack() as stack:
+            start = self.now()
             value = stack.enter_context(handler.prepare(deepcopy(job)))
-            self.items[op] = dict(created=self.now(), handler=handler, value=value, cpu=cpu,
+            created = self.now()
+            self._record(job, start, created)
+            self.loads += 1
+            self.items[op] = dict(created=created, handler=handler, value=value, cpu=cpu,
+                                  requires=deepcopy(job["requires"]), digest=attempts.checksum(job),
                                   mem=mem, stack=stack.pop_all())
         return True
 
@@ -125,12 +178,20 @@ class LocalNode:
                 and len(self.permitted(job)) >= policy.cards)
 
     def prepare(self, job):
+        self.cache.sweep(self.capacity)
         if not self.allowed(job):
             self.cache.release(job["operation_id"])
             return False
         if self.capacity(deepcopy(job["requires"])) is not True:
+            self.cache.release(job["operation_id"])
             return False
-        return self.cache.prepare(job, self.handlers[job["operation_id"]])
+        op = job["operation_id"]
+        if not self.cache.prepare(job, self.handlers[op]):
+            return False
+        if not self.ready_for_dispatch(job):
+            self.cache.release(op)
+            return False
+        return True
 
     def ready(self, job):
         self.cache.expire()
@@ -141,7 +202,12 @@ class LocalNode:
         return op in self.cache.items and self.cache.items[op]["handler"] is self.handlers[op]
 
     def ready_for_dispatch(self, job):
-        return self.ready(job) and self.capacity(deepcopy(job["requires"])) is True
+        if not self.ready(job):
+            return False
+        if self.capacity(deepcopy(job["requires"])) is True:
+            return True
+        self.cache.release(job["operation_id"])
+        return False
 
     def eligible(self, job, snapshot):
         cards = snapshot["devices"]
@@ -272,6 +338,8 @@ class LocalNode:
                      "worker_outcome_reconcile")
                 trace.all("exited")
         if reason is not None:
+            if reason in ("capacity", "expired"):
+                self.cache.release(op)
             self.gate.refuse(job, policy, ticket, reason)
         else:
             self.cache.release(op)

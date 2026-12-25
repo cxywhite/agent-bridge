@@ -1,4 +1,5 @@
 """Opt-in Windows delivery to a pinned, owner-provisioned Linux pilot."""
+from contextvars import ContextVar
 from pathlib import Path
 import re
 import subprocess
@@ -10,6 +11,8 @@ from ..protocol.core import Fault, digest, encoded, need, read_json, safe_path, 
 from ..protocol.message_v2 import exact
 from ..routing import resolve
 from . import execution, maintenance, planning
+
+DISCOVERY_DEADLINE = ContextVar("discovery_deadline", default=None)
 
 
 def arguments(modes):
@@ -27,6 +30,8 @@ def arguments(modes):
         command.add_argument("--min-free-mib", type=int, default=2048)
     source = preflight.add_mutually_exclusive_group()
     source.add_argument("--observe", action="store_true", help="Explicitly request live maintenance samples")
+    preflight.add_argument("--as-ready", action="store_true",
+                           help="With --observe, stream compact JSON lines before the final report")
     source.add_argument("--snapshot", type=Path, help="Read an Observer or Router snapshot offline")
     preflight.add_argument('--inspection-batch', help='Explicitly select an approved read-only inspection checkout')
     preflight.add_argument('--inspection-sha256')
@@ -82,6 +87,68 @@ for root,dirs,files in os.walk(src,followlinks=False):
   seen[str(p.relative_to(src))]=sha(read(p))
 assert seen==manifest['files']
 os.chdir(base)
+'''
+
+DEVICE_VIEW = r'''
+def device_view():
+ def available(name,kind):
+  try:
+   return kind(os.lstat('/dev/'+name).st_mode)
+  except FileNotFoundError:
+   return False
+  except OSError:
+   return None
+ control=available('nvidiactl',stat.S_ISCHR)
+ cards=[available('nvidia'+str(i),stat.S_ISCHR) for i in range(32)]
+ count=None if None in cards else sum(cards)
+ return dict(control=control,numbered_devices=count,index_limit=32)
+'''
+
+# Only the maintenance client selects this fixed program. The small observer
+# checkout contains no execution handler, worker, or task ledger.
+OBSERVE_ONLY = VERIFY.replace('bridge-execution-', 'bridge-observer-') + DEVICE_VIEW + r'''
+import resource, signal
+assert req['verb']=='phase9' and manifest['schema']=='bridge-inspection-only/1'
+assert manifest['container']==maintenance_identity
+packet=req['packet']
+assert set(packet)=={'target','node','batch','mode','pin','model','collection','headers','kv','nonce'}
+assert packet['mode']=='observe' and re.fullmatch('[0-9a-f]{32}',packet['nonce'])
+assert req['release']=='bridge-observer-'+packet['batch']
+assert all(packet[k]==manifest[k] for k in ('target','node','batch','pin'))
+assert packet['collection'] in ('models','loop_transformer_model') and type(packet['headers']) is bool
+signal.alarm(25)
+os.nice(10)
+os.sched_setaffinity(0,{min(os.sched_getaffinity(0))})
+resource.setrlimit(resource.RLIMIT_CORE,(0,0))
+resource.setrlimit(resource.RLIMIT_CPU,(10,10))
+resource.setrlimit(resource.RLIMIT_AS,(512*1048576,)*2)
+sys.path.insert(0,str(src))
+from agent_bridge.protocol.core import encoded,relative,safe_path
+from agent_bridge.scheduler import inspection,resources
+supervisor=resources.Supervisor(maintenance_scope,maintenance_identity)
+def mounted(root,path):
+ lines=resources.read_text('/proc/self/mountinfo').splitlines()
+ mounts=[Path(line.split()[4]) for line in lines]
+ assert mounts.count(root)==1 and not any(root in m.parents and (m==path or m in path.parents or path in m.parents) for m in mounts)
+ line=lines[mounts.index(root)]
+ assert sha(line.encode())==manifest['mounts'][str(root)]
+ safe_path(path)
+ return sha(encoded([manifest['node'],maintenance_identity,line,packet['pin']]))
+model=kv=None
+if packet['model'] is not None:
+ assert len(relative(packet['model']).parts)==1
+ model=Path('/root/share')/packet['collection']/packet['model']
+ mounted(Path('/root/share'),model)
+if packet['kv'] is not None:
+ kv=Path('/root/myshare')/relative(packet['kv'])
+ mounted(Path('/root/myshare'),kv)
+result=inspection.inspect(model,packet['headers'],kv,scope=lambda:mounted(Path('/root/share'),model))
+result['gpu']['device_view']=device_view()
+facts=result['resources']
+facts['admission']=dict(supervisor.report(facts),cpu_trial=False,ouro=False)
+result.update({k:packet[k] for k in ('target','node','batch','pin','nonce')})
+result.update(scope='inspection_only',can_submit=False)
+sys.stdout.buffer.write(encoded(result))
 '''
 
 SETUP = VERIFY + r'''
@@ -140,16 +207,23 @@ sys.stdout.buffer.write(encoded(result)+b'\n')
 '''
 
 
-def endpoint(ledger, target, registry):
+def endpoint(ledger, target, registry, allow_inspection=False):
     need(sys.platform == "win32" and sys.flags.isolated and sys.dont_write_bytecode and __debug__,
          "owner_windows_entry_required")
     need(ledger is not None, "missing_execution_ledger")
     path = ledger / "endpoints" / (gpu.label(target) + ".json")
     cfg = gpu.load(path, 4096)
-    exact(cfg, {"target", "node", "alias", "binding", "release", "manifest", "identity"},
-          "invalid_execution_endpoint")
+    keys = {"target", "node", "alias", "binding", "release", "manifest", "identity"}
+    if type(cfg) is dict and cfg.get("scope") == "inspection_only":
+        need(allow_inspection, "inspection_only_endpoint")
+        exact(cfg, keys | {"scope", "batch", "pin"}, "invalid_inspection_endpoint")
+        need(re.fullmatch("[0-9]{8}-[a-z0-9]{1,16}", cfg["batch"])
+             and re.fullmatch("[0-9a-f]{64}", cfg["pin"])
+             and cfg["release"] == "bridge-observer-" + cfg["batch"], "invalid_inspection_endpoint")
+    else:
+        exact(cfg, keys, "invalid_execution_endpoint")
+        need(re.fullmatch("bridge-execution-[a-z0-9-]{1,48}", cfg["release"]), "invalid_endpoint_binding")
     need(cfg["target"] == target and re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9.-]{0,62}", cfg["alias"])
-         and re.fullmatch("bridge-execution-[a-z0-9-]{1,48}", cfg["release"])
          and re.fullmatch("[0-9a-f]{64}", cfg["manifest"]), "invalid_endpoint_binding")
     gpu.label(cfg["node"])
     reg = read_json(registry)
@@ -167,7 +241,13 @@ def endpoint(ledger, target, registry):
 def exchange(config, container_sha, verb, packet):
     program = BOOT
     timeout = 35
-    if verb == "phase9":
+    if "scope" in config:
+        need(config["scope"] == "inspection_only" and verb == "phase9"
+             and packet.get("mode") == "observe", "inspection_only_endpoint")
+        need(all(packet.get(k) == config[k] for k in ("target", "node", "batch", "pin")),
+             "inspection_binding_changed")
+        program = OBSERVE_ONLY
+    elif verb == "phase9":
         from . import field
         program = field.program(packet["mode"], packet.get("pin"))
         if packet["mode"] in ("tests", "launch", "prepare"):
@@ -180,12 +260,23 @@ def exchange(config, container_sha, verb, packet):
         program = SETUP + PROBE
     request = {k: config[k] for k in ("release", "manifest", "identity")}
     mode = packet.get("mode") if verb == "phase9" else None
+    deadline = DISCOVERY_DEADLINE.get()
+    if deadline is not None:
+        need(mode in ("status", "probe", "observe"), "discovery_read_only")
+        timeout = min(timeout, deadline - time.perf_counter())
+        if timeout <= 0:
+            raise TimeoutError()
     raw, prior = maintenance.invoke(config["alias"], container_sha, program,
                                     encoded(dict(request, verb=verb, packet=packet)), timeout=timeout,
                                     readonly=mode in ("status", "probe", "observe", "progress") or verb in ("readiness","capacity"),
                                     with_budget=mode in ("probe", "observe", "launch", "prepare") or verb in ("submit", "capacity"))
     row = strict_json_loads(raw)
-    if prior and mode in ("status", "probe", "observe", "progress"):
+    stats = maintenance.observation()
+    if stats and mode in ("status", "probe", "observe", "progress"):
+        row["transport"] = dict(stats)
+        if prior:
+            row["transport"]["recovered_from"] = prior
+    elif prior and mode in ("status", "probe", "observe", "progress"):
         row["transport"] = dict(attempts=2, recovered_from=prior, submission_retried=False)
     return row
 

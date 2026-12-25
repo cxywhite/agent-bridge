@@ -1,10 +1,11 @@
 """Two read-only samples per pinned node. No execution rights or reservations."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import subprocess
+import sys
 import time
 
 from .. import gpu
-from ..protocol.core import Fault, need, safe_path
+from ..protocol.core import Fault, encoded, need, safe_path
 from ..protocol.message_v2 import exact
 from . import dispatch, planning, pool
 
@@ -137,8 +138,7 @@ def _snapshot(entry, minimum, now):
 
 def _live(cfg, cid, target, count, minimum):
     source = "approved_maintenance_receipt"
-    # Bound age in the caller's clock domain, including connection time and
-    # time waiting for the batch. Do not compare two machines' wall clocks.
+    # Only a local pre-send timestamp may exclude the handshake from sample age.
     start = time.monotonic()
     wall = time.time()
     row = dispatch.exchange(cfg, cid, "readiness", dict(cards=count, minimum=minimum))
@@ -149,17 +149,40 @@ def _live(cfg, cid, target, count, minimum):
         return _empty(source, "unobservable", "incomplete_telemetry")
     finished = time.monotonic()
     result = _empty(source, "supported", "observed")
+    stats = dispatch.maintenance.observation()
+    sent, sent_wall = dispatch.maintenance.sample_start(start, wall)
+    if stats:
+        result["transport"] = stats
     result.update(inventory=data["inventory"], candidates=len(data["observed"]), scope="container",
                   sampled_at=row["remote_clock"]/1000, sampled_clock="node", valid_clock="client",
-                  valid_until=wall + pool.MAX_SNAPSHOT_AGE,
-                  deadline=start + pool.MAX_SNAPSHOT_AGE, finished=finished,
+                  valid_until=sent_wall + pool.MAX_SNAPSHOT_AGE,
+                  deadline=sent + pool.MAX_SNAPSHOT_AGE, finished=finished,
                   query_ms=round((finished - start) * 1000))
     return result
+
+
+def emit_sample(target, row, count):
+    """One advisory event. Recheck freshness at output, independently of the final report."""
+    deadline, until = row.get("deadline"), row["valid_until"]
+    fresh = (until is not None and time.time() < until and deadline is not None
+             and time.monotonic() < deadline)
+    expired = until is not None and not fresh
+    candidates = row["candidates"] if fresh else None
+    event = dict(schema="bridge-preflight-event/1", target=target, can_submit=False,
+                 state="unknown" if expired else row["state"], reason="expired" if expired else row["reason"],
+                 sampled_at=row["sampled_at"], sampled_clock=row.get("sampled_clock"),
+                 valid_until=until, valid_clock=row.get("valid_clock"), query_ms=row.get("query_ms"),
+                 inventory=row["inventory"] if fresh else None, candidates=candidates,
+                 group_available=None if candidates is None else candidates >= count)
+    sys.stdout.buffer.write(encoded(event)+b"\n")
+    sys.stdout.buffer.flush()
 
 
 def preflight(args, registry, route, parser):
     """Discovery is offline by default. Never promote an unavailable view to another backend."""
     targets, count, minimum = limits(args)
+    stream = getattr(args, "as_ready", False)
+    need(not stream or args.observe, "stream_requires_observation")
     inspection_batch = getattr(args, 'inspection_batch', None)
     inspection_pin = getattr(args, 'inspection_sha256', None)
     need(bool(inspection_batch) == bool(inspection_pin) and (not inspection_batch or args.observe),
@@ -185,7 +208,7 @@ def preflight(args, registry, route, parser):
                 path.stat()
             except FileNotFoundError:
                 continue
-            cfg, cid = dispatch.endpoint(ledger, target, registry)
+            cfg, cid = dispatch.endpoint(ledger, target, registry, True)
             need(cfg["target"] == target, "readiness_pair_mismatch")
             bindings[target] = cfg, cid
         except PermissionError:
@@ -204,17 +227,24 @@ def preflight(args, registry, route, parser):
 
     def observe(target):
         cfg, cid = bindings[target]
+        limited = cfg.get("scope") == "inspection_only"
         try:
             if args.snapshot:
+                if limited:
+                    return _empty(source, "forbidden", "inspection_only_endpoint")
                 return _snapshot(snapshots.get(cfg["node"]), minimum, time.time())
             if args.observe:
-                if inspection_batch:
+                if inspection_batch or limited:
                     from . import field
                     import re
-                    need(re.fullmatch('[0-9]{8}-[a-z0-9]{1,16}', inspection_batch)
-                         and re.fullmatch('[0-9a-f]{64}', inspection_pin), 'invalid_inspection_batch')
+                    batch = inspection_batch or cfg["batch"]
+                    pin = inspection_pin or cfg["pin"]
+                    if limited and (batch != cfg["batch"] or pin != cfg["pin"]):
+                        return _empty("approved_inspection", "forbidden", "inspection_binding_changed")
+                    need(re.fullmatch('[0-9]{8}-[a-z0-9]{1,16}', batch)
+                         and re.fullmatch('[0-9a-f]{64}', pin), 'invalid_inspection_batch')
                     began, wall = time.monotonic(), time.time()
-                    row = field.request((cfg,cid), inspection_batch, 'observe', pin=inspection_pin,
+                    row = field.request((cfg,cid), batch, 'observe', pin=pin,
                                         model=None, collection='models', headers=False, kv=None)
                     sample = row['gpu']
                     state = 'supported' if sample['state'] == 'observed' else 'forbidden' if sample['state'] == 'blocked' else 'unobservable'
@@ -223,7 +253,8 @@ def preflight(args, registry, route, parser):
                     if 'transport' in row:
                         out['transport'] = row['transport']
                     finished = time.monotonic()
-                    out.update(deadline=began+5, finished=finished, valid_until=wall+5,
+                    sent, sent_wall = dispatch.maintenance.sample_start(began, wall)
+                    out.update(deadline=sent+5, finished=finished, valid_until=sent_wall+5,
                                sampled_clock='node', valid_clock='client',
                                query_ms=round((finished-began)*1000))
                     if sample['fresh_for_decision']:
@@ -232,6 +263,8 @@ def preflight(args, registry, route, parser):
                         out.update(state='unknown', reason='expired')
                     return out
                 return _live(cfg, cid, target, count, minimum)
+            if limited:
+                return dict(_empty(source, "supported", "inspection_only_endpoint"), query="gpu-inspect")
             return dict(_empty(source, "supported", "not_sampled"), query="gpu-readiness")
         except PermissionError:
             return _empty(source, "forbidden", "access_denied")
@@ -245,7 +278,11 @@ def preflight(args, registry, route, parser):
                       'connection_closed' if isinstance(exc, (ConnectionError, EOFError)) else
                       str(exc) if isinstance(exc, Fault) and str(exc) in known else 'observation_unverified')
             state = 'forbidden' if reason in {'policy_denied', 'remote_policy_denied', 'action_denied'} else 'unobservable'
-            return _empty(source, state, reason)
+            out = _empty("approved_inspection" if limited and args.observe else source, state, reason)
+            hop = getattr(exc, "failure_hop", None)
+            if hop in ("gateway", "destination", "direct", "unknown"):
+                out["failure_hop"] = hop
+            return out
 
     unique = []
     for target, (cfg, cid) in bindings.items():
@@ -254,7 +291,17 @@ def preflight(args, registry, route, parser):
             rows[target] = _empty(source, "unknown", "duplicate_binding")
         else:
             unique.append(target)
-    if args.observe and len(unique) > 1:
+    if stream:
+        for target in targets:
+            if target not in unique:
+                emit_sample(target, rows[target], count)
+        with ThreadPoolExecutor(max_workers=MAX_LIVE_QUERIES) as executor:
+            futures = {executor.submit(observe, target):target for target in unique}
+            for future in as_completed(futures):
+                target = futures[future]
+                rows[target] = future.result()
+                emit_sample(target, rows[target], count)
+    elif args.observe and len(unique) > 1:
         # Workers only read verified bindings. Merge in request order on the caller.
         with ThreadPoolExecutor(max_workers=MAX_LIVE_QUERIES) as executor:
             rows.update(zip(unique, executor.map(observe, unique)))

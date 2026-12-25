@@ -1,15 +1,17 @@
 """Opt-in Ouro-1.4B verification and bounded next-token inference."""
 from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 import hashlib
 import math
 import os
 from pathlib import Path
 import stat
+import time
 from uuid import UUID
 
 from .. import gpu
-from ..protocol.core import digest, encoded, need, safe_path, strict_json_loads
+from ..protocol.core import Fault, digest, encoded, need, safe_path, strict_json_loads
 from . import inventory, linux_worker, live
 
 TASK = "ouro-forward-check"
@@ -79,8 +81,75 @@ def decode(header, size, shapes):
     return {key: (lo, hi, tuple(shapes[key])) for lo, hi, key in spans}
 
 
-def load_image(path, size, expected, shapes, *, loader=None):
+def _disk_read():
+    try:
+        with open("/proc/self/io", encoding="ascii") as stream:
+            return next(int(row.split()[1]) for row in stream if row.startswith("read_bytes:"))
+    except (OSError, StopIteration, ValueError, IndexError):
+        return None
+
+
+def _settle_worker(metrics):
+    """After join, Linux can still list a native thread during its final teardown."""
+    started = time.perf_counter_ns()
+    for retry in range(41):
+        if linux_worker.single_threaded():
+            metrics["thread_rechecks"] = retry
+            metrics["thread_settle_ms"] = (time.perf_counter_ns()-started)/1e6
+            return
+        if retry < 40:
+            time.sleep(.005)
+    raise Fault("model_worker_still_active")
+
+
+def _read_body(stream, image, hasher, metrics, capacity):
+    """Overlap one in-order hash with the next disjoint read. Join before fork."""
+    view = memoryview(image)
+    read = wait = hashed = hash_cpu = offset = chunks = 0
+    before = _disk_read()
+    start = time.perf_counter_ns()
+    check_at = start
+
+    def update(part):
+        tick, cpu = time.perf_counter_ns(), time.thread_time_ns()
+        hasher.update(part)
+        return time.perf_counter_ns()-tick, time.thread_time_ns()-cpu
+
+    pending = None
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="ouro-hash") as worker:
+        while offset < len(view):
+            tick = time.perf_counter_ns()
+            if capacity is not None and tick >= check_at:
+                need(capacity() is True, "model_host_capacity")
+                check_at = tick + 1_000_000_000
+            tick = time.perf_counter_ns()
+            got = stream.readinto(view[offset:offset+4*gpu.MIB])
+            read += time.perf_counter_ns()-tick
+            need(got and got > 0, "model_truncated")
+            if pending is not None:
+                tick = time.perf_counter_ns()
+                wall, cpu = pending.result()
+                wait += time.perf_counter_ns()-tick
+                hashed += wall
+                hash_cpu += cpu
+            pending = worker.submit(update, view[offset:offset+got])
+            offset += got
+            chunks += 1
+        tick = time.perf_counter_ns()
+        wall, cpu = pending.result()
+        wait += time.perf_counter_ns()-tick
+    elapsed = time.perf_counter_ns()-start
+    after = _disk_read()
+    metrics.update(chunks=chunks, body_bytes=offset, pipeline_ms=elapsed/1e6,
+                   read_ms=read/1e6, hash_ms=(hashed+wall)/1e6, hash_cpu_ms=(hash_cpu+cpu)/1e6,
+                   hash_wait_ms=wait/1e6, storage_read_bytes=(
+                       after-before if None not in (before, after) and after >= before else None))
+
+
+def load_image(path, size, expected, shapes, *, loader=None, timings=None, capacity=None):
     """Use one bounded, owned RAM copy. Never import model code or unpickle data."""
+    metrics = timings if timings is not None else {}
+    started = time.perf_counter_ns()
     path = safe_path(path)
     info = path.lstat()
     need(stat.S_ISREG(info.st_mode) and info.st_size == size, "model_size")
@@ -98,14 +167,14 @@ def load_image(path, size, expected, shapes, *, loader=None):
         body_size = size - 8 - n
         spans = decode(strict_json_loads(raw), body_size, shapes)
         hasher = hashlib.sha256(prefix + raw)
+        tick = time.perf_counter_ns()
+        metrics["header_ms"] = (tick-started)/1e6
+        if capacity is not None:
+            need(capacity() is True, "model_host_capacity")
+        tick = time.perf_counter_ns()
         image = bytearray(body_size)
-        view = memoryview(image)
-        offset = 0
-        while offset < body_size:
-            got = stream.readinto(view[offset:offset+4*gpu.MIB])
-            need(got and got > 0, "model_truncated")
-            hasher.update(view[offset:offset+got])
-            offset += got
+        metrics["allocation_ms"] = (time.perf_counter_ns()-tick)/1e6
+        _read_body(stream, image, hasher, metrics, capacity)
         end = os.fstat(stream.fileno())
         need(not stream.read(1) and end.st_size == size and info.st_mtime_ns == end.st_mtime_ns
              and hasher.hexdigest() == expected, "model_changed")
@@ -119,6 +188,36 @@ def stage(key, count):
     if key.startswith("model.layers."):
         return int(key.split(".")[2]) // (LAYERS // 2)
     return 1
+
+
+def transfer_groups(spans, count):
+    """Adjacent BF16 tensors on one device can share a single GPU allocation."""
+    group = []
+    for key, (lo, hi, shape) in sorted(spans.items(), key=lambda item: item[1][0]):
+        rank = stage(key, count)
+        # Keep the alignment of fresh CUDA allocations. Never pad, repack or split a tensor.
+        if group and (rank != owner or lo != end or (lo-start) % 256 or hi-start > 128*gpu.MIB):
+            yield owner, start, end, group
+            group = []
+        if not group:
+            owner, start = rank, lo
+        group.append((key, (lo-start)//2, (hi-lo)//2, shape))
+        end = hi
+    if group:
+        yield owner, start, end, group
+
+
+def copy_weights(image, spans, devices, torch, mark):
+    weights, started = {}, set()
+    for rank, start, end, group in transfer_groups(spans, len(devices)):
+        host = torch.frombuffer(image, dtype=torch.bfloat16, offset=start, count=(end-start)//2)
+        block = host.to(devices[rank])
+        if rank not in started:
+            mark(rank, "allocated")
+            started.add(rank)
+        for key, offset, size, shape in group:
+            weights[key] = block.narrow(0, offset, size).view(*shape)
+    return weights
 
 
 def schedule(count):
@@ -180,10 +279,13 @@ def evaluate(prepared, cards, mark, *, ids=IDS, predict=False, reference=None):
     image, spans, torch_version, driver, identity = prepared
     need(live.DRIVER.resolve(strict=True) == driver and driver_identity(driver) == identity,
          "changed_driver_file")
+    mark(0, "import_start")
     import torch
     import torch.nn.functional as fn
+    mark(0, "torch_loaded")
     need(torch.__version__ == torch_version and not torch.cuda.is_initialized(), "model_runtime")
     verify_cuda(cards)
+    mark(0, "driver_verified")
     count = len(cards)
     need(torch.cuda.device_count() == count, "cuda_group_mismatch")
     torch.set_num_threads(1)
@@ -197,18 +299,13 @@ def evaluate(prepared, cards, mark, *, ids=IDS, predict=False, reference=None):
                  "model_capacity_changed")
             torch.cuda.set_per_process_memory_fraction(5120*gpu.MIB/total, device=i)
             mark(i, "cuda_ready")
-    weights, constants, started = {}, [], set()
+    constants = []
     with torch.inference_mode():
-        for key, (start, end, shape) in spans.items():
-            i = stage(key, count)
-            value = torch.frombuffer(image, dtype=dtype, offset=start, count=(end-start)//2)
-            weights[key] = value.view(*shape).to(devices[i])
-            if i not in started:
-                mark(i, "allocated")
-                started.add(i)
-        for i, device in enumerate(devices):
+        weights = copy_weights(image, spans, devices, torch, mark)
+        for i in range(count):
             torch.cuda.synchronize(i)
             mark(i, "weights_ready")
+        for i, device in enumerate(devices):
             pos = torch.arange(len(ids), device=device, dtype=torch.float32)
             inv = 1.0 / (1_000_000.0 ** (torch.arange(0, 128, 2, device=device).float()/128))
             phase = torch.outer(pos, inv).repeat(1, 2)
@@ -219,7 +316,12 @@ def evaluate(prepared, cards, mark, *, ids=IDS, predict=False, reference=None):
             z = x.float()
             return weights[key] * (z * torch.rsqrt(z.square().mean(-1, keepdim=True)+1e-6)).to(dtype)
 
+        entered = set()
+
         def block(x, index, rank):
+            if rank not in entered:
+                mark(rank, "block_entered")
+                entered.add(rank)
             prefix = f"model.layers.{index}."
             cos, sin, mask = constants[rank]
             h = norm(x, prefix + "input_layernorm.weight")
@@ -273,7 +375,8 @@ def driver_identity(path):
     return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def handler(job, policy, pins, authorize, permitted, headroom, *, deadline=None, input_ids=None, scope=None):
+def handler(job, policy, pins, authorize, permitted, headroom, *, deadline=None, input_ids=None, scope=None,
+            timings=None):
     """Only the trusted local registry can construct this inference handler."""
     policy.check(job)
     shapes = layout()
@@ -291,19 +394,31 @@ def handler(job, policy, pins, authorize, permitted, headroom, *, deadline=None,
 
     @contextmanager
     def prepare(current):
+        metrics = timings if timings is not None else {}
+        metrics.clear()
+        started, cpu = time.perf_counter_ns(), time.process_time_ns()
         policy.check(current)
         need(authorize(current) is True and headroom(dict(BUDGET)) is True, "model_host_capacity")
+        need(linux_worker.single_threaded(), "model_worker_not_isolated")
         driver = live.DRIVER.resolve(strict=True)
         need(driver.parent == live.DRIVER.parent, "unexpected_driver_path")
         identity = driver_identity(driver)
+        tick = time.perf_counter_ns()
         live.check_file(driver, pins.driver_sha256)
+        metrics["driver_ms"] = (time.perf_counter_ns()-tick)/1e6
+        tick = time.perf_counter_ns()
         need(callable(scope), "model_preparation_scope")
         folder = pins.weights.parent
         row = inventory.scan(folder, headers=True, scope=scope())
         need("preparation" in row, "model_preparation_incomplete")
         loader = inventory.Loader(folder, row["preparation"], scope)
-        image, spans = load_image(pins.weights, pins.size, pins.sha256, shapes, loader=loader)
+        metrics["inventory_ms"] = (time.perf_counter_ns()-tick)/1e6
+        image, spans = load_image(pins.weights, pins.size, pins.sha256, shapes, loader=loader,
+                                  timings=metrics, capacity=lambda: headroom(dict(BUDGET)))
+        _settle_worker(metrics)
         need(authorize(current) is True and driver_identity(driver) == identity, "model_approval_changed")
+        metrics.update(prepare_ms=(time.perf_counter_ns()-started)/1e6,
+                       cpu_ms=(time.process_time_ns()-cpu)/1e6)
         yield (image, spans, pins.torch_version, driver, identity), loader
 
     def current_inputs(prepared):

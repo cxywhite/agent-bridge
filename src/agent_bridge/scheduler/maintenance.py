@@ -5,8 +5,42 @@ import re
 import shlex
 import subprocess
 import time
+from contextlib import contextmanager
 
 from ..protocol.core import Fault, need
+
+_pool = None
+
+
+@contextmanager
+def client(folder, mode):
+    """One owner per Windows CLI. Discovery threads share the same small pool."""
+    global _pool
+    from . import ssh_pool
+    need(_pool is None, 'maintenance_client_busy')
+    _pool = ssh_pool.configured(folder, mode)
+    try:
+        yield
+    finally:
+        current, _pool = _pool, None
+        if current:
+            current.close()
+
+
+def observation():
+    return getattr(_pool.local, 'stats', None) if _pool else None
+
+
+def sample_start(start, wall):
+    sent = getattr(_pool.local, 'sent', None) if _pool else None
+    if sent and sent[0] >= start and sent[1] >= wall:
+        return sent[0], min(sent[1], wall + (sent[0]-start))
+    return start, wall
+
+
+def managed(alias, cid):
+    from .ssh_pool import binding
+    return _pool is not None and binding(alias, cid) in _pool.routes
 
 
 # Only the selected container's membership and its ancestors are inspected. No
@@ -132,18 +166,28 @@ def classify(stderr):
 
 def invoke(alias, container_sha, program, payload, *, timeout, readonly, with_budget):
     raw = program.encode()
-    command = shlex.join(['/usr/bin/python3', '-I', '-B', '-c', HOST, container_sha,
-                          hashlib.sha256(raw).hexdigest(), '1' if with_budget else '0'])
+    identity = [container_sha, hashlib.sha256(raw).hexdigest(), '1' if with_budget else '0']
     data = str(len(raw)).encode() + b'\n' + raw + payload
     # OpenSSH only exposes the server's pre-authentication banner at debug level.
     # stderr is classified in memory and never included in a receipt or a log.
     args = ['C:/Windows/System32/OpenSSH/ssh.exe', '-vv', '-T', '-o', 'BatchMode=yes',
             '-o', 'StrictHostKeyChecking=yes', '-o', 'UpdateHostKeys=no', '-o', 'ForwardAgent=no',
-            '-o', 'ClearAllForwardings=yes', '-o', 'ConnectTimeout=8', alias, command]
+            '-o', 'ClearAllForwardings=yes', '-o', 'ConnectTimeout=8', alias]
+    if _pool:
+        from .ssh_pool import binding
+        _pool.local.stats = None
+        _pool.local.sent = None
+        hops = _pool.routes.get(binding(alias, container_sha))
+        if hops:
+            return _pool.run(args, HOST, identity, data, timeout, readonly, classify, hops)
+    args.append(shlex.join(['/usr/bin/python3', '-I', '-B', '-c', HOST, *identity]))
     start = time.monotonic()
     prior = None
     for attempt in range(2):
-        p = subprocess.run(args, input=data, capture_output=True, timeout=timeout)
+        remaining = timeout - (time.monotonic()-start) if attempt else timeout
+        if remaining <= 0:
+            raise TimeoutError()
+        p = subprocess.run(args, input=data, capture_output=True, timeout=remaining)
         if p.returncode == 82:
             raise Fault('wrong_execution_container')
         if p.returncode == 84:

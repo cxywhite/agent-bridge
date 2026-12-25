@@ -12,7 +12,9 @@ from .. import gpu
 from ..protocol.core import Fault, encoded, need, strict_json_loads
 from . import attempts, runtime
 
-STEPS = ("cuda_ready", "allocated", "first_work", "weights_ready", "warming", "running")
+STARTUP = ("import_start", "torch_loaded", "driver_verified")
+STEPS = STARTUP + ("cuda_ready", "allocated", "first_work", "weights_ready", "warming", "running",
+                   "block_entered")
 MAX_RESULT = 4096
 
 
@@ -66,6 +68,10 @@ def child(fd, cards, seconds, valid, compute):
     if not valid():
         return 75
     result = compute(mark)
+    if (0, "torch_loaded") in seen:
+        import resource
+        peaks = [sys.modules["torch"].cuda.max_memory_allocated(i) for i in range(len(cards))]
+        send(fd, ["peak", resource.getrusage(resource.RUSAGE_SELF).ru_maxrss, peaks])
     if type(result) is int:
         send(fd, ["token", result])
     else:
@@ -113,7 +119,7 @@ def receipt(cards, trace, expected, pid, code, raw):
          and type(code) is int and -127 <= code <= 255, "worker_result_reconcile")
     attempts.number(pid, 1)
     rows = [strict_json_loads(line) for line in raw.splitlines()]
-    need(len(rows) <= 2 + len(cards) * len(STEPS) and all(type(r) is list for r in rows),
+    need(len(rows) <= 3 + len(cards) * len(STEPS) and all(type(r) is list for r in rows),
          "worker_result_reconcile")
     if rows:
         first = rows.pop(0)
@@ -131,14 +137,30 @@ def receipt(cards, trace, expected, pid, code, raw):
             need(rows and rows.pop() == ["result", fingerprint(expected)], "worker_output_mismatch")
     elif rows and rows[-1][:1] == ["result"]:
         rows.pop()
+    if rows and rows[-1][:1] == ["peak"]:
+        peak = rows.pop()
+        need(len(peak) == 3 and type(peak[2]) is list and len(peak[2]) == len(cards)
+             and type(peak[1]) is int and 0 < peak[1] <= 2**40 and
+             all(type(n) is int and 0 <= n <= 2**40 for n in peak[2]), "worker_peak_invalid")
+        for card, value in zip(cards, peak[2]):
+            trace.records[trace.keys[card]].update(worker_rss_kib=peak[1], torch_peak_bytes=value)
     last = trace.header["at"][0]
     seen = set()
+    startup = 0
     for row in rows:
         need(len(row) == 4, "invalid_worker_event")
         index, step, mono, wall = row
-        need(type(index) is int and 0 <= index < len(cards) and step in STEPS
-             and (step == "cuda_ready" or (index, "cuda_ready") in seen)
-             and (step not in ("weights_ready", "first_work") or (index, "allocated") in seen)
+        need(type(index) is int and 0 <= index < len(cards) and step in STEPS, "invalid_worker_event")
+        if step in STARTUP:
+            need(index == 0 and startup < len(STARTUP) and STARTUP[startup] == step
+                 and len(seen) == startup, "invalid_worker_event")
+            startup += 1
+        else:
+            need(startup in (0, len(STARTUP)) and (step == "cuda_ready" or (index, "cuda_ready") in seen),
+                 "invalid_worker_event")
+        need((step not in ("weights_ready", "first_work") or (index, "allocated") in seen)
+             and (step != "block_entered" or ((index, "weights_ready") in seen and (index, "first_work") not in seen))
+             and (not startup or step != "first_work" or (index, "block_entered") in seen)
              and (index, step) not in seen and type(mono) is int
              and last <= mono <= int(trace.monotonic()*1_000_000), "invalid_worker_event")
         last = mono

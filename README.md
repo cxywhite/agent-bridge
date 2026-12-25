@@ -27,6 +27,10 @@ python -I -B bridge.py --target demo check
 
 ## 可选的 GPU 任务调度
 
+**个人使用 · 轻量部署 · 尽量节省 Token**。调度器帮助个人在共享节点上安排自己的实验，提高空闲资源利用率。优先复用现有环境和连接，日常采样、排队、选卡和回执核对由程序完成。已知问题按规则处理，遇到新问题先查共享知识，仍需判断时再请 Agent 分析必要的证据。
+
+**核心职责是让真实实验尽早开始、连续运行，并在竞争失败时保留排队时间和可复用的准备结果。** 用从资源可用到首次计算的时间、从提交到有效结果的时间和重复准备成本衡量改进。模型加载优先采用成熟框架。新节点先接入[只读观测](docs/observation.md)，通信、资源观测和模型执行分别验收。单次采样不授予执行权。
+
 Windows Agent 可先[按当前聊天找回任务](docs/usage.md#按当前聊天找回任务)，再用 [gpu-preflight](docs/gpu-runtime.md#只读发现资源查询能力) 查看各节点的查询能力。已审核并准备好批次的推理任务使用 [gpu-llm](docs/gpu-worker.md#一条命令执行已登记的推理)。收到回执后按[业务状态](docs/usage.md#windows-下读取业务结果)判断普通消息结果，推理结果按原操作编号对账。
 
 轻量调度器在 `feature/lightweight-scheduler` 分支开发。节点侧的 [GPU Observer 和 GPU Pool](src/agent_bridge/scheduler/) 与发起端共用一个仓库。普通消息与文件命令不会启动节点组件。

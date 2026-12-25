@@ -128,6 +128,49 @@ v2 使用 `upload --source <已授权路径>`，已核验的结果使用 `downlo
 现有配对使用部署目录的 bridge.py，不传 --state。作为独立安装包运行的 agent-bridge 只处理已预配的通用 v2 运行目录，须显式指定绝对 --state。不要用它打开旧客户端的在线状态。
 
 
+### 上传进度与原编号核对
+
+Windows 配对和通用 v2 的上传、续传、远端状态查询均可加 `--progress`。Windows 仍核验配对客户端、目标和数据通道身份，使用本项目的 v2 实现和原账本。不加参数时仍走原兼容客户端。Linux 原生增量通道不支持此选项。
+
+~~~powershell
+python -I -B $bridge --target $target upload --source $approvedSource --transfer-id $id --progress
+~~~
+
+每个目标独立保存一个规范 UUID。上传和续传的中间进度以 JSON 行写到 stderr，最多每秒一条，在阶段切换或收到确认时更新。最终 stdout 仍是单个 JSON 对象。只在隔离测试中使用 `--pause-after-chunks 2` 主动暂停。超时或失败后先核对原编号和清单。
+
+~~~powershell
+python -I -B $bridge --target $target transfer-status --transfer-id $id --progress
+~~~
+
+只有返回 `receiving`、清单匹配、源未变且原发送进程已退出时，才显式执行 `resume-transfer --transfer-id $id --progress`。已验证的传输无需续传。带进度的查询需要原上传计划，其他来源的传输沿用原查询。
+
+- `progress.sent_bytes` 统计本次交给数据管道的载荷。`confirmed_bytes` 为整份清单的远端确认量，`new_confirmed_bytes` 只计本次逐块确认。全部字节已确认仍须等 `verified` 最终回读回执。
+- 查询失败检查退出码和 stderr。缓存带 `cached`、`stale`、`confirmed_at` 和 `age_seconds`。每个编号的本地进度记录上限为 512 KiB，满后保留旧记录。续传始终重新向远端核对偏移。
+- `seconds` 分列准备计划、连接、清单握手、源校验、分块传输及等待确认、提交、查询和回执阶段。`elapsed_seconds` 统计本次尝试，`effective_Bps` 按本次确认字节除以传输及等待确认时间。`checkpoint_gap_seconds` 包含人工等待。旧接收端无法独立计量回读时间或断线时长，这两项为 null。
+
+### 环境预检
+
+在已审核部署的 Windows 配对上按需运行以下只读命令。目标和批次取自本机验收记录。
+
+~~~powershell
+python -I -B $bridge --target $target env-preflight --batch $batch --interpreter system
+python -I -B $bridge --target $target env-preflight --batch $batch --interpreter empty --details
+~~~
+
+仅检查系统 Python 或批次内已核验的空环境。对照 [Doc-to-LoRA 固定锁文件](https://github.com/SakanaAI/doc-to-lora/blob/baa85db4d5df9b29d618af432d6ebf28b3ad5a29/uv.lock) 中 Linux Python 3.10 及以上的四个固定版本，默认显示差异。`unknown` 需要复核。元数据一致不能证明可推理。空环境仅用于验证隔离，已有安装内容时拒绝执行该入口。
+
+`creation` 分列工作区新建、符号链接、venv 和 ensurepip。模块可发现性不保证可执行。未登记的业务权限保持 unknown，先核对是否有部分目录，再由独立获准的维护端接手。预检不会创建、修补或清理环境。
+
+### Windows 维护连接
+
+只有部署方核验并启用的两条共享入口路由使用本策略。正常使用无需增加参数。握手按本机共享锁排队，收到就绪信号即释放锁。只读请求在发送前遇到 MaxStartups、早期握手关闭或代理转发失败时，最多退避重连一次。写入使用独立连接，结果未知时查原编号。
+
+同一 CLI 调用内，同一目标、容器绑定、程序摘要和预算模式的只读查询可复用 SSH。每次仍复查容器并执行独立检查。每条连接最多 16 次读取，空闲 8 秒或年龄达到 60 秒后不再复用，CLI 退出即关闭。原有消息助手和文件通道保持原状。
+
+在已登记的环境预检命令末尾加 `--verify-reuse` 可连读两次。检查 `first_transport` 和 `transport` 的 `attempts`、`reused`、`gate_ms`、`handshake_ms`、`request_ms`。遇到 MaxStartups，`failure_hop` 表示直连、跳板、目标或未知。完整查询耗时包含排队。只有客户端确认采样请求尚未发送时，才从发送前的本机时间开始计算样本年龄，等待其他节点仍计入年龄。
+
+维护命令可在子命令之前加 `--ssh-mode original` 单次使用旧通道。维护人员可在已审核路由上用 `--ssh-mode trial` 试用候选。只读预检失败不能推断空闲或获得执行许可。不要因切换通道而重复投递。
+
 ## 端点配置与端口冲突
 
 路由标签只选择本机已登记的配对，不从消息或工作目录猜测端点。公共客户端不要求固定应用端口。部署方应优先使用 SSH 标准输入输出和本机 IPC，避免为每个用户开放 TCP 监听。

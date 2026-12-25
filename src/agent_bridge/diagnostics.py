@@ -13,7 +13,7 @@ STAGES = {"local_binding", "local_input", "broker_ipc", "adapter_start", "transp
 SUBMISSION = {"submitted", "not_submitted", "unknown"}
 READ_ONLY = {"check", "status", "tasks", "capabilities", "query", "wait", "transfer-status",
              "peer-query", "peer-wait", "gpu-readiness", "gpu-preflight", "gpu-pool-status",
-             "gpu-completion", "gpu-receive", "gpu-inspect"}
+             "gpu-completion", "gpu-receive", "gpu-inspect", "env-preflight"}
 POLICY = {"action_denied", "policy_denied", "remote_policy_denied", "data_action_denied"}
 CONNECTION = {"connection_unavailable", "connection_closed", "response_unknown",
               "connection_unavailable_before_submission"}
@@ -81,7 +81,14 @@ def describe(exc, action):
     if state != "not_submitted" or action in ("wait", "query") and code == "timeout":
         hint = "reconcile_original_id"
     row = dict(error=error, code=code, stage=stage, submission_state=state, next_action=hint)
+    if hasattr(exc, "transfer_progress"):
+        row.update(progress=exc.transfer_progress, next_action="reconcile_original_transfer")
+        if error in ("source_changed_after_plan", "existing_transfer_source_changed"):
+            row["next_action"] = "stop_review_source"
     reason = getattr(exc, "transport_code", None)
+    hop = getattr(exc, "failure_hop", None)
+    if hop in ("gateway", "destination", "direct", "unknown"):
+        row["failure_hop"] = hop
     if reason in ("ssh_maxstartups", "ssh_banner_closed", "ssh_banner_timeout", "ssh_identity_rejected",
                   "ssh_proxy_forward_failed", "timeout", "connection_closed", "connection_unavailable"):
         row.update(transport_code=reason, stage="transport", submission_retried=False)

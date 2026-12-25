@@ -19,6 +19,24 @@ def response(target="east"):
 
 
 class ReadinessTests(TestCase):
+    def test_device_view_distinguishes_absent_and_denied_without_opening_devices(self):
+        import stat
+        from types import SimpleNamespace
+        def fake(path):
+            if path in ("/dev/nvidiactl", "/dev/nvidia3"):
+                return SimpleNamespace(st_mode=stat.S_IFCHR)
+            raise FileNotFoundError()
+        context = dict(stat=stat, os=SimpleNamespace(lstat=fake))
+        exec(dispatch.DEVICE_VIEW, context)
+        view = context["device_view"]
+        self.assertEqual(view(), dict(control=True, numbered_devices=1, index_limit=32))
+        def absent(path):
+            if path == "/dev/nvidiactl":
+                raise PermissionError()
+            raise FileNotFoundError()
+        context["os"].lstat = absent
+        self.assertEqual(view(), dict(control=None, numbered_devices=0, index_limit=32))
+
     def test_pinned_two_target_cli_no_compute(self):
         registry = fixture() / "registry.json"
         new_json(registry, {})
@@ -69,7 +87,8 @@ class DiscoveryTests(TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             new_json(path, {})
 
-    def binding(self, root, target, registry):
+    def binding(self, root, target, registry, allow_inspection):
+        self.assertTrue(allow_inspection)
         return dict(node="node"+target, target=target), target
 
     def check(self, args, registry, command):
@@ -98,6 +117,46 @@ class DiscoveryTests(TestCase):
         for row in rows.values():
             self.assertIsNone(row["inventory"])
             self.assertIsNone(row["group_available"])
+
+    def test_observer_only_discovers_and_never_claims_capacity(self):
+        from agent_bridge.scheduler import field
+        def limited(*args):
+            cfg, cid = self.binding(*args)
+            return dict(cfg, scope="inspection_only", batch="20260101-read", pin="a"*64), cid
+        self.assertEqual(self.discover(binding=limited)["east"]["query"], "gpu-inspect")
+        sample = dict(gpu=dict(state="observed", reason="sampled", observed_at=NOW,
+                               fresh_for_decision=True, devices=[{}, {}]), resources={})
+        with patch.object(field, "request", return_value=sample) as request:
+            row = self.discover("--observe", binding=limited)["east"]
+            self.assertEqual(request.call_args.args[1:], ("20260101-read", "observe"))
+            self.assertEqual(row["inventory"], 2)
+            self.assertIsNone(row["group_available"])
+            self.assertIsNone(row["candidates"])
+            wrong = self.discover("--observe", "--inspection-batch", "20260101-read",
+                                  "--inspection-sha256", "b"*64, binding=limited)["east"]
+            self.assertEqual(wrong["reason"], "inspection_binding_changed")
+            request.assert_called_once()
+
+    def test_observer_only_rejects_execution_before_transport(self):
+        compile(dispatch.OBSERVE_ONLY, "<inspection>", "exec")
+        cfg = dict(target="east", node="nodeeast", scope="inspection_only",
+                   batch="20260101-read", pin="a"*64)
+        with patch.object(dispatch.maintenance, "invoke") as send:
+            for verb, mode in (("submit", "observe"), ("phase9", "launch"), ("phase9", "stage"),
+                               ("phase9", "prepare"), ("readiness", "observe")):
+                with self.assertRaisesRegex(Fault, "inspection_only_endpoint"):
+                    dispatch.exchange(cfg, "id", verb, dict(mode=mode))
+            with self.assertRaisesRegex(Fault, "inspection_binding_changed"):
+                dispatch.exchange(cfg, "id", "phase9", dict(cfg, mode="observe", target="west"))
+            send.assert_not_called()
+
+    def test_execution_endpoint_cannot_open_an_observer_registration(self):
+        with patch.object(dispatch.sys, "platform", "win32"), \
+                patch.object(gpu, "load", return_value={"scope": "inspection_only"}), \
+                patch.object(dispatch, "read_json") as routes:
+            with self.assertRaisesRegex(Fault, "inspection_only_endpoint"):
+                dispatch.endpoint(self.root, "east", self.registry)
+            routes.assert_not_called()
 
     def test_inspection_is_not_a_group_grant_and_expires_during_batch_wait(self):
         from agent_bridge.scheduler import field
@@ -147,6 +206,37 @@ class DiscoveryTests(TestCase):
         self.assertEqual(rows["west"]["state"], "unobservable")
         self.assertIsNone(rows["west"]["candidates"])
         self.assertNotIn("PRIVATE", str(rows))
+
+    def test_stream_delivers_fast_node_before_slow_peer(self):
+        from threading import Event
+        sent = Event()
+        def exchange(cfg, cid, *_):
+            if cid == "east":
+                self.assertTrue(sent.wait(3))
+            return response(cid)
+        def emit(target, row, count):
+            if target == "west":
+                sent.set()
+        with patch.object(readiness,"emit_sample",side_effect=emit) as events:
+            rows = self.discover("--observe","--as-ready","--also-target","west",exchange=exchange)
+        self.assertEqual([c.args[0] for c in events.call_args_list],["west","east"])
+        self.assertEqual(list(rows),["east","west"])
+        with self.assertRaisesRegex(Fault,"stream_requires_observation"):
+            self.discover("--as-ready")
+
+    def test_stream_suppresses_expired_capacity(self):
+        import io, json
+        row = dict(state="supported", reason="observed", sampled_at=NOW, valid_until=NOW+1,
+                   deadline=2, candidates=2, inventory=3)
+        stream = io.BytesIO()
+        with patch.object(readiness.sys,"stdout") as out, patch.object(readiness.time,"time",return_value=NOW), \
+                patch.object(readiness.time,"monotonic",return_value=2):
+            out.buffer = stream
+            readiness.emit_sample("east", row, 2)
+        event = json.loads(stream.getvalue())
+        self.assertEqual(event["reason"],"expired")
+        self.assertIsNone(event["group_available"])
+        self.assertFalse(event["can_submit"])
 
     def test_default_observation_reports_bounded_ssh_signals(self):
         for signal, expected in [('ssh_maxstartups','ssh_maxstartups'),('PRIVATE','connection_closed')]:

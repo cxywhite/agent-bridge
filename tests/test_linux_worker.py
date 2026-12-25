@@ -15,6 +15,31 @@ def frames(count, at, *, pid=42, expected="a"*64):
 
 
 class LinuxWorkerTests(NodeFixture):
+    def test_startup_events_order_and_first_layer_boundary(self):
+        group = tuple(self.node.devices)
+        at = self.now*1_000_000
+        ticket = self.ticket()
+        events = [[0, step, at, at] for step in worker.STARTUP]
+        for index in (0,1):
+            events.extend([index, step, at, at] for step in
+                          ("cuda_ready","allocated","weights_ready","block_entered","first_work"))
+        def collect(items):
+            trace = progress.Trace(ticket,group,self.node.wall,self.node.monotonic)
+            rows = [["worker",42,at-1], *items, ["result","a"*64]]
+            raw = b"".join(encoded(r)+b"\n" for r in rows)
+            worker.receipt(group,trace,"a"*64,42,0,raw)
+            return trace.records[trace.keys[group[0]]]
+        self.assertIn("driver_verified",collect(events))
+        measured = collect(events + [["peak", 1234, [56, 78]]])
+        self.assertEqual((measured["worker_rss_kib"], measured["torch_peak_bytes"]), (1234, 56))
+        for bad in (["peak", -1, [56,78]], ["peak", 1, [56]], ["peak", 1, [1,True]]):
+            with self.assertRaisesRegex(Fault,"worker_peak_invalid"):
+                collect(events+[bad])
+        for invalid in (events[1:], events[:2]+events[3:], events[:6]+events[7:],
+                        [[1,*events[0][1:]],*events[1:]], events+[events[-1]]):
+            with self.assertRaisesRegex(Fault,"invalid_worker_event"):
+                collect(invalid)
+
     def install(self):
         self.register(self.node, self.task, 2)
         policy = self.node.handlers[self.op].registration

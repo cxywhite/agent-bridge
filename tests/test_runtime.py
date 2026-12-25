@@ -84,6 +84,53 @@ class MockLock:
 
 
 class RuntimeTests(NodeFixture):
+    def test_ready_cache_reuse_revalidates_and_never_renews(self):
+        check = Mock(side_effect=[True, False])
+        self.node.handlers[self.op] = replace(self.node.handlers[self.op], recheck=check)
+        self.assertTrue(self.node.prepare(self.task))
+        self.now += 29
+        self.assertTrue(self.node.prepare(self.task))
+        cache = self.node.cache
+        self.assertEqual((cache.loads, cache.hits), (1,1))
+        self.now += 1
+        self.assertFalse(self.node.ready(self.task))
+        self.assertTrue(self.node.prepare(self.task))
+        with self.assertRaisesRegex(Fault, "preparation_changed"):
+            self.node.prepare(self.task)
+        self.assertFalse(self.loaded or cache.items)
+
+    def test_wait_busy_to_idle_reuses_one_image_without_locks(self):
+        from agent_bridge.scheduler.trial_node import await_group
+        ticket = self.ticket()
+        self.assertTrue(self.node.prepare(self.task))
+        busy = self.snapshot()
+        for card in busy["devices"]:
+            card["process_count"] = 1
+        self.node.source = Mock(side_effect=[busy, self.snapshot(), busy, self.snapshot(), self.snapshot()])
+        def sleep(delay):
+            self.assertFalse(self.held)
+            self.now += delay
+        group, _ = await_group(self.node,self.task,ticket,1,3,self.now+5,clock=lambda:self.now,sleep=sleep)
+        self.assertEqual((len(group),self.node.cache.loads), (1,1))
+        self.assertFalse(self.held)
+        self.capacity.return_value = False
+        self.assertEqual(await_group(self.node,self.task,ticket,1,1,self.now+5,clock=lambda:self.now),
+                         ((), "capacity"))
+        self.assertFalse(self.loaded)
+        self.worker.assert_not_called()
+
+    def test_wait_ends_without_acquiring_devices(self):
+        from agent_bridge.scheduler.trial_node import await_group
+        self.node.prepare(self.task)
+        for card in self.cards:
+            card["process_count"] = 1
+        def sleep(delay):
+            self.now += delay
+        outcome = await_group(self.node,self.task,self.ticket(),1,1,self.now+5,clock=lambda:self.now,sleep=sleep)
+        self.assertEqual(outcome, ((), "device"))
+        self.assertFalse(self.held)
+        self.worker.assert_not_called()
+
     def test_cached_input_drift_before_consumption(self):
         check = Mock(side_effect=Fault("model_shard_changed"))
         self.node.handlers[self.op] = replace(self.node.handlers[self.op], recheck=check)

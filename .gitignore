@@ -43,6 +43,9 @@
 !/src/agent_bridge/sessions/client_v2.py
 !/src/agent_bridge/transports/__init__.py
 !/src/agent_bridge/transports/transfers.py
+!/src/agent_bridge/transports/progress.py
+!/src/agent_bridge/environment.py
+!/tests/test_environment.py
 !/tests/receiver.py
 !/tests/run.py
 !/tests/support.py
@@ -126,7 +129,11 @@
 !/tests/test_check_protocol.py
 !/docs/observation.md
 !/src/agent_bridge/scheduler/maintenance.py
+!/src/agent_bridge/scheduler/ssh_pool.py
+!/tests/test_ssh_pool.py
 !/src/agent_bridge/protocol/dsh.py
 !/src/agent_bridge/paired_observation.py
 !/src/agent_bridge/protocol/paired_receiver.py
 !/tests/test_paired_receiver.py
+!/src/agent_bridge/scheduler/cpu_check.py
+!/tests/test_cpu_check.py

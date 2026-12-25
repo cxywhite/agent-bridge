@@ -16,9 +16,16 @@ from .routing import resolve, verify_binding
 def parser():
     p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     p.add_argument("--target", required=True, help="Exact target label from the pairing")
+    p.add_argument("--ssh-mode", choices=("trial", "original"), default=argparse.SUPPRESS,
+                   help="Maintenance only. Test reviewed routes or use the original single connection")
     p.add_argument("--state", type=Path, help="Provisioned runtime for the generic client")
     modes = p.add_subparsers(dest="action", required=True)
     modes.add_parser("check", help="Check local binding without opening a connection")
+    env = modes.add_parser("env-preflight", help="Read the registered system Python and reviewed lock subset")
+    env.add_argument("--batch", required=True)
+    env.add_argument("--interpreter", choices=("system", "empty"), required=True)
+    env.add_argument("--details", action="store_true")
+    env.add_argument("--verify-reuse", action="store_true", help="Perform a second read and verify session reuse")
     for name in ("status", "tasks", "capabilities", "reconnect", "stop"):
         modes.add_parser(name)
     for key in ("context", "project", "task"):
@@ -49,8 +56,11 @@ def parser():
                  "publish-result", "link-artifact"):
         cmd = modes.add_parser(name)
         cmd.add_argument("--transfer-id", required=name not in ("upload", "publish-result"))
+        if name in ("upload", "transfer-status", "resume-transfer"):
+            cmd.add_argument("--progress", action="store_true", help="Show v2 confirmed bytes and phase timings")
         if name == "upload":
             cmd.add_argument("--source", type=Path, required=True)
+            cmd.add_argument("--pause-after-chunks", type=int, help="With --progress, stop after N acknowledgements")
         if name == "download":
             cmd.add_argument("--destination", type=Path, required=True)
         if name == "publish-result":
@@ -85,6 +95,8 @@ def execute(root, args):
     from .transports import transfers as files
 
     action = args.action
+    if getattr(args, "progress", False):
+        return files.tracked(root, args)
     if action == "upload":
         plan = files.plan(root, args.source, args.transfer_id)
         return files.upload(root, plan)
@@ -142,8 +154,31 @@ def route(args, registry, argv):
         need(0 < args.timeout <= 1800, "invalid_timeout")
     with diagnostics.during("local_binding", "not_submitted"):
         root, adapter, entry = binding(args, registry)
+        pause = getattr(args, "pause_after_chunks", None)
+        if pause is not None:
+            need(args.progress and pause > 0, "positive_pause_requires_progress")
+        if getattr(args, "progress", False):
+            need(entry is None, "progress_requires_v2")
         if any(hasattr(args,k) for k in ('checks','observe_progress','after_seq')):
             need(adapter and registry, 'pinned_observer_required')
+    if args.action == "env-preflight":
+        from . import environment
+        need(adapter and registry, "pinned_observer_required")
+        from .scheduler import maintenance, dispatch
+        if args.verify_reuse:
+            cfg, cid = dispatch.endpoint(registry.parent / "gpu-live", args.target, registry, True)
+            need(maintenance.managed(cfg["alias"], cid), "maintenance_pool_not_enabled")
+        result = environment.remote(args, registry)
+        first = maintenance.observation()
+        if args.verify_reuse:
+            need(first is not None, "maintenance_pool_not_enabled")
+            result = environment.remote(args, registry)
+            second = maintenance.observation()
+            need(second and second["reused"], "maintenance_reuse_unconfirmed")
+            result["first_transport"] = first
+        if first:
+            result["transport"] = maintenance.observation()
+        return result
     filters = {}
     if args.action == "tasks":
         filters = {k: v for k in ("context", "project", "task") if (v := getattr(args, k)) is not None}
@@ -165,6 +200,8 @@ def route(args, registry, argv):
                     client="pinned" if adapter else "package")
     if adapter:
         # Reuse the existing broker and operation ledger. Never clone their state.
+        if getattr(args, "progress", False):
+            return execute(root, args)
         if hasattr(args,'checks'):
             from . import paired_observation
             return paired_observation.send(root, registry, adapter, args)
@@ -211,7 +248,17 @@ def main(argv=None, *, registry=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     args = parser().parse_args(argv)
     try:
-        result = route(args, registry, argv)
+        managed = args.action.startswith("gpu-") or args.action == "env-preflight" or hasattr(args, "observe_progress")
+        mode = vars(args).pop("ssh_mode", None)
+        if mode:
+            need(managed and args.action != "wait" and registry and sys.platform == "win32",
+                 "windows_maintenance_only")
+        if managed and registry and sys.platform == "win32":
+            from .scheduler import maintenance
+            with maintenance.client(registry.parent / "gpu-live" / "ssh-v1", mode):
+                result = route(args, registry, argv)
+        else:
+            result = route(args, registry, argv)
         if type(result) is int:
             return result
         sys.stdout.buffer.write(encoded(result) + b"\n")

@@ -9,13 +9,44 @@ from test_planning import job, queue
 
 
 class DomainTests(NodeFixture):
+    def test_queue_event_pressure_and_idle_expiry(self):
+        service = self.service()
+        self.assertEqual(list(service.serve([("queued", ())])), [dict(state="waiting")])
+        self.assertEqual(len(self.loaded), 2)
+        self.assertFalse(self.held)
+        self.capacity.return_value = False
+        list(service.serve([("tick", ())]))
+        self.assertFalse(self.loaded)
+        self.capacity.return_value = True
+        service.prepare()
+        self.now += 30
+        list(service.serve([("tick", ())]))
+        self.assertFalse(self.loaded)
+        self.worker.assert_not_called()
+
+    def test_recent_costs_are_versioned_bounded_and_secondary(self):
+        service = self.service()
+        service.prepare()
+        cache = self.node.cache
+        for i in range(36):
+            cache._record(dict(self.task, task=str(i)), self.now-1, self.now)
+        cache._record(self.task, self.now-2, self.now)
+        cache._record(self.task, self.now-4, self.now)
+        self.assertEqual(len(cache.profiles), 32)
+        self.assertEqual(cache.estimate(self.task), 3000)
+        self.assertIsNone(cache.estimate(dict(self.task, versions={})))
+        self.west.cache._record(self.task, self.now-1, self.now)
+        self.assertEqual(service.run_once(["east","west"])["target"], "west")
+        self.now += 300
+        self.assertIsNone(cache.estimate(self.task))
+
     def setUp(self):
         super().setUp()
         root = self.root / "queue"
         root.mkdir(mode=0o700)
         self.queue = coordinator.Queue(root, ["east", "west"])
 
-    def service(self, cards=1, **options):
+    def service(self, cards=1, *, sources=("east", "west"), **options):
         self.queue.add(queue(self.task), 2, False, self.now-600, gpu_count=cards)
         self.register(self.node, self.task, cards, **options)
         self.west = self.build("west")
@@ -27,7 +58,21 @@ class DomainTests(NodeFixture):
         self.west.reserve = lambda req, reg, root, **kw: (MockLock(reg[0], {reg[0]["uuid"]}), {})
         self.register(self.west, self.task, cards, **options)
         return domain.Domain(self.queue, self.book, {"east": self.node, "west": self.west},
-                             {self.op: self.node.handlers[self.op].registration}, clock=lambda: self.now)
+                             {self.op: self.node.handlers[self.op].registration}, clock=lambda: self.now,
+                             preparation_sources=dict(zip(("east", "west"), sources)))
+
+    def test_shared_source_prefers_ready_peer_and_reuses_only_one_copy(self):
+        service = self.service(sources=("shared", "shared"))
+        self.assertEqual(service.prepare(["west"]), [(self.op, "west")])
+        self.assertEqual(service.prepare(), [(self.op, "west")])
+        self.assertEqual((self.node.cache.loads, self.west.cache.loads, self.west.cache.hits), (0, 1, 1))
+        self.assertEqual(service.run_once(["west"])["state"], "completed")
+
+    def test_unknown_storage_does_not_duplicate_preparation(self):
+        service = self.service(sources=())
+        self.assertEqual(service.prepare(), [(self.op, "east")])
+        self.assertEqual(service.prepare(["west"]), [(self.op, "west")])
+        self.assertFalse(self.node.cache.items)
 
     def test_registered_ouro_two_nodes_one_group_reuses_host_weights(self):
         from agent_bridge.scheduler import linux_worker, ouro, progress
@@ -204,7 +249,11 @@ class DomainTests(NodeFixture):
         self.capacity.return_value = False
         self.assertEqual(service.run_once(["east"])["state"], "waiting")
         self.assertEqual(self.book.status(self.task, service.policies[self.op])["generation"], 0)
+        self.assertFalse(self.loaded)
         self.capacity.return_value = True
+        # Restored headroom requires fresh preparation, never reload on an idle notification.
+        self.assertEqual(service.run_once(["east"])["state"], "waiting")
+        self.assertIn((self.op,"east"), service.prepare())
         self.assertEqual(service.run_once(["east"])["state"], "completed")
         self.worker.assert_called_once()
 

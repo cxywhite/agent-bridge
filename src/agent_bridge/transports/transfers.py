@@ -4,6 +4,7 @@ from pathlib import Path
 from agent_bridge.sessions import client_v2
 from agent_bridge.protocol.core import CHUNK, Fault, digest, encoded, need, new_json, read_json, relative, safe_path, uid, write_frame, read_frame
 from agent_bridge.sessions.broker import ssh_command
+from .progress import Progress, confirmed, emit_stderr
 
 
 def file_hash(path):
@@ -36,8 +37,10 @@ class DataClient:
                 self.close()
                 raise
 
-    def call(self, request):
+    def call(self, request, *, progress=None, size=0):
         write_frame(self.process.stdin, request)
+        if progress:
+            progress.sent += size
         result = read_frame(self.process.stdout)
         if 'error' in result:
             raise Fault(result['error'])
@@ -87,45 +90,108 @@ def plan(root, source, tid=None):
     return record
 
 
-def upload(root, record, transport=None, pause_after=None):
+def tracked(root, args):
+    tid = uid(args.transfer_id or str(uuid.uuid4()))
+    meter = Progress(tid, emit_stderr if args.action != 'transfer-status' else None)
+    folder = safe_path(root / 'transfers' / tid)
+    try:
+        if args.action == 'upload':
+            record = plan(root, args.source, tid)
+        else:
+            record = read_json(folder / 'plan.json')
+            need(record['transfer_id'] == tid, 'transfer_plan_mismatch')
+        manifest = record['manifest']
+        meter.bind(folder, manifest)
+        if args.action == 'transfer-status':
+            meter.enter('connect')
+            with DataClient(runtime_config(root)) as wire:
+                meter.enter('status')
+                result = wire.call(dict(action='status', transfer_id=tid))
+                meter.observe(result, manifest)
+        else:
+            result = upload(root, record, pause_after=getattr(args, 'pause_after_chunks', None),
+                            progress=meter)
+        return dict(result, progress=meter.report(final=True))
+    except (OSError, EOFError, Fault, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        exc.transfer_id = tid
+        exc.stage = 'local_input' if meter.phase in ('plan', 'source_verify') else 'transport'
+        exc.submission = 'not_submitted' if meter.phase in ('plan', 'connect') else 'unknown'
+        if hasattr(meter, 'total'):
+            exc.transfer_progress = meter.report(final=True, failed=True)
+        raise
+
+
+def upload(root, record, transport=None, pause_after=None, progress=None):
     config = runtime_config(root)
     source = allowed_source(config, record['source'])
     tid = uid(record['transfer_id'])
     manifest = record['manifest']
     own = transport is None
+    if progress:
+        progress.enter('connect')
+        progress.report()
     wire = transport or DataClient(config)
     chunks = 0
     try:
+        if progress:
+            progress.enter('begin')
         state = wire.call(dict(action='begin', transfer_id=tid, manifest=manifest))
+        if progress:
+            progress.observe(state, manifest)
+        else:
+            confirmed(state, tid, manifest)
         if state['status'] == 'verified':
-            need(state.get('transfer_id') == tid and state.get('manifest_sha256') == digest(encoded(manifest)), 'receipt_manifest_mismatch')
+            save_receipt(root, tid, state)
             return state
         for i, item in enumerate(manifest['files']):
+            if progress:
+                progress.enter('source_verify')
+                progress.report()
+            relative(item['name'])
             path = source if record['source_is_file'] else source / item['name']
             need(file_hash(path) == item['sha256'], 'source_changed_after_plan')
             offset = state['offsets'][i]
-            need(type(offset) is int and 0 <= offset <= item['size'], 'invalid_upload_offset')
+            if progress:
+                progress.enter('transfer_ack')
             with path.open('rb') as stream:
                 stream.seek(offset)
                 while (raw := stream.read(CHUNK)):
-                    result = wire.call(dict(action='chunk', transfer_id=tid, file=i, offset=offset, data=base64.b64encode(raw).decode(), sha256=digest(raw)))
-                    need(result.get('offset') == offset + len(raw), 'upload_chunk_offset_mismatch')
+                    need(offset + len(raw) <= item['size'], 'source_changed_after_plan')
+                    request = dict(action='chunk', transfer_id=tid, file=i, offset=offset,
+                                   data=base64.b64encode(raw).decode(), sha256=digest(raw))
+                    result = wire.call(request, progress=progress, size=len(raw)) if progress else wire.call(request)
+                    need(result.get('status') == 'chunk_verified' and type(result.get('offset')) is int
+                         and result['offset'] == offset + len(raw), 'upload_chunk_offset_mismatch')
                     offset = result['offset']
                     chunks += 1
+                    if progress:
+                        progress.ack(len(raw))
                     if pause_after and chunks >= pause_after:
                         return dict(status='paused', transfer_id=tid, offset=offset)
+                need(offset == item['size'], 'source_changed_after_plan')
+        if progress:
+            progress.enter('commit')
+            progress.report()
         receipt = wire.call(dict(action='commit', transfer_id=tid))
-        need(receipt.get('transfer_id') == tid and receipt.get('status') == 'verified' and receipt['manifest_sha256'] == digest(encoded(manifest)), 'receipt_manifest_mismatch')
-        folder = root / 'transfers' / tid
-        p = folder / 'receipt.json'
-        if p.exists():
-            need(read_json(p) == receipt, 'receipt_changed')
+        need(receipt.get('status') == 'verified', 'receipt_manifest_mismatch')
+        if progress:
+            progress.observe(receipt, manifest)
+            progress.enter('receipt')
         else:
-            new_json(p, receipt)
+            confirmed(receipt, tid, manifest)
+        save_receipt(root, tid, receipt)
         return receipt
     finally:
         if own:
             wire.close()
+
+
+def save_receipt(root, tid, receipt):
+    p = root / 'transfers' / tid / 'receipt.json'
+    if p.exists():
+        need(read_json(p) == receipt, 'receipt_changed')
+    else:
+        new_json(p, receipt)
 
 
 def download(root, tid, destination):

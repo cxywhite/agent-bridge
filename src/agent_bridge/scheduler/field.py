@@ -1,6 +1,6 @@
 """Pinned, short-lived field verification. All submitted payloads are fixed by this client."""
 from argparse import Namespace
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 import re
 import subprocess
@@ -8,7 +8,7 @@ import time
 
 from .. import gpu
 from ..protocol.core import Fault, digest, encoded, need, safe_path, uid
-from . import attempts, completion, dispatch, ouro, planning, pool, trial_node
+from . import attempts, completion, dispatch, ouro, planning, pool, runtime, trial_node
 
 MODULES = ("advisor", "attempts", "broker", "completion", "coordinator", "domain", "execution", "knowledge", "resources", "inventory", "inspection",
            "linux_worker", "live", "observer", "ouro", "placement", "planning", "pool",
@@ -58,7 +58,10 @@ def arguments(modes):
     llm.add_argument("--batch", required=True)
     llm.add_argument("--review-sha256", required=True)
     llm.add_argument("--operation-id", required=True)
-    llm.add_argument("--status", action="store_true", help="Only query the original owner")
+    behavior = llm.add_mutually_exclusive_group()
+    behavior.add_argument("--status", action="store_true", help="Only query the original owner")
+    behavior.add_argument("--wait-seconds", type=int, default=0,
+                          help="Recheck only while no permit has been issued, up to 180 seconds")
     cmd = modes.add_parser("gpu-trial", help="Isolated acceptance on a pinned maintenance route")
     cmd.add_argument("--batch", required=True)
     cmd.add_argument("--mode", required=True, choices=MODES)
@@ -69,6 +72,8 @@ def arguments(modes):
     cmd.add_argument("--review-sha256")
     cmd.add_argument("--recover-unissued-cpu", action="store_true",
                      help="Recover only a proven pre-grant collision between two registered CPU fixtures")
+    cmd.add_argument("--confirm-unstarted-prepare", metavar="INVENTORY_SHA256",
+                     help="Recheck a verified empty RAM-check ledger after the original transport timeout")
 
 
 # The shell command never receives a path, program or expression from a task.
@@ -182,11 +187,20 @@ def proof(items,name,row):
    assert item['exit_code']==0 and item['result_sha256']==row['result_sha256'] and item['worker'][0]>0
    if 'input_ids' in intent['spec']:assert item['next_token_id']==row['next_token_id']
    events=['initializing','cuda_ready','allocated','first_work','exited','released']
-   if name.startswith('ouro'):events.insert(3,'weights_ready')
+   if name.startswith('ouro'):
+    events.insert(3,'weights_ready')
+    if 'block_entered' in item:events.insert(4,'block_entered')
+    if 'import_start' in item:events[1:1]=['import_start','torch_loaded','driver_verified']
    ticks=[item[event][0]-start['at'][0] for event in events]
    assert ticks==sorted(ticks) and ticks[0]>=0
    times.append(dict(zip(events,[n/1000 for n in ticks])))
  assert sorted(t['first_work'] for t in times)==row.get('first_work_ms',[])
+ if 'torch_peak_bytes' in row or any('torch_peak_bytes' in r for r in end['records'].values()):
+  assert sorted(r['torch_peak_bytes'] for r in end['records'].values())==row['torch_peak_bytes']
+  assert max(r['worker_rss_kib'] for r in end['records'].values())==row['worker_rss_kib']
+ if row['state']=='completed' and ('startup_ms' in row or any('import_start' in t for t in times)):
+  assert [{k:v for k,v in t.items() if k not in ('exited','released')}
+          for t in times if 'import_start' in t]==[row['startup_ms']]
  return dict(consumed=True,released=True,steps_ms=times)
 '''
 
@@ -194,7 +208,7 @@ PREPARE = r'''
 def prepare_only():
  import resource, signal
  from agent_bridge.protocol.core import uid, Fault
- from agent_bridge.scheduler import ouro, attempts, resources
+ from agent_bridge.scheduler import ouro, attempts, resources, runtime, linux_worker
  assert set(packet)=={'target','node','batch','mode','pin','operation_id','profile','collection','driver','review'}
  op=uid(packet['operation_id'])
  assert manifest['driver_sha256']==packet['driver'] and json.loads(read(folder/'tests.json'))['state']=='passed'
@@ -217,7 +231,9 @@ def prepare_only():
  policy=attempts.Registration(attempts.checksum(job),1)
  def allowed(current):
   return current==job and time.monotonic()-start<45 and supervisor.allows(ouro.BUDGET)
- handler=ouro.handler(job,policy,model,allowed,lambda _:frozenset(),supervisor.allows,
+ timings={}
+ cache=runtime.ReadyCache(1,4096,30)
+ handler=ouro.handler(job,policy,model,allowed,lambda _:frozenset(),supervisor.allows,timings=timings,
     scope=lambda:trial_node.model_scope(model.weights,manifest,supervisor,job['versions']))
  intent=dict(operation_id=op,review=packet['review'],pin=approved,target=manifest['target'])
  result=dict(**intent,state='waiting_for_capacity',weights_verified=False,ram_image_loaded=False,
@@ -225,14 +241,25 @@ def prepare_only():
  if not allowed(job):return {k:v for k,v in result.items() if k not in identity}
  save(folder/'prepare-intent.json',wire(intent))
  try:
-  with handler.prepare(job) as prepared:
-   assert handler.recheck(prepared) is True and allowed(job)
-   payload,loader=prepared
-   result.update(state='completed',weights_verified=True,ram_image_loaded=True,
-                 bytes=model.size,tensors=len(payload[1]),sha256=model.sha256,
-                 preparation_sha256=loader.pin,rechecked=True)
- except (OSError,Fault,MemoryError,ValueError,RuntimeError) as exc:
-  result.update(state='failed',reason=str(exc) if isinstance(exc,Fault) else type(exc).__name__)
+  if not cache.prepare(job,handler):raise Fault("model_cache_full")
+  if not linux_worker.single_threaded():raise Fault("model_worker_still_active")
+  tick=time.monotonic()
+  cache.sweep(supervisor.allows)
+  if op not in cache.items or not allowed(job):raise Fault("model_capacity_lost")
+  if not cache.prepare(job,handler) or cache.loads!=1 or cache.hits!=1:raise Fault("model_reuse_miss")
+  if not allowed(job):raise Fault("model_recheck_expired")
+  timings['reuse_ms']=round((time.monotonic()-tick)*1000,4)
+  result.update(state='completed',weights_verified=True,ram_image_loaded=True,
+                bytes=model.size,tensors=len(cache.items[op]['value'][0][1]),sha256=model.sha256,
+                preparation_sha256=cache.items[op]['value'][1].pin,rechecked=True,timings=timings,
+                loads=cache.loads,hits=cache.hits,observed_at=int(time.time()),
+                collection=packet['collection'],torch=model.torch_version)
+ except (OSError,Fault,MemoryError,ValueError,RuntimeError,AssertionError) as exc:
+  result.update(state='failed',reason=str(exc) if isinstance(exc,Fault) else type(exc).__name__,
+                timings=timings,loads=cache.loads,hits=cache.hits)
+ finally:
+  cache.close()
+  result['cache_entries_after_release']=len(cache.items)
  result.update(seconds=round(time.monotonic()-start,4),rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
  save(folder/'prepare.json',wire(result))
  return {k:v for k,v in result.items() if k not in identity}
@@ -340,6 +367,8 @@ def connect(args, registry, route, parser, name):
     command = ["--target", target, "check"]
     checked = route(parser().parse_args(command), registry, command)
     need(checked["network"] is False and checked["target"] == target, "trial_pair_changed")
+    if getattr(args, "action", None) == "gpu-inspect":
+        return dispatch.endpoint(registry.parent / "gpu-live", target, registry, True)
     return dispatch.endpoint(registry.parent / "gpu-live", target, registry)
 
 
@@ -366,6 +395,8 @@ def request(endpoint, batch, mode, **fields):
                 code = "connection_unavailable"
             error = Fault(code)
             error.stage, error.submission = "transport", "not_submitted"
+            if hasattr(exc, "failure_hop"):
+                error.failure_hop = exc.failure_hop
             raise error from exc
         if mode in ("status", "probe", "observe", "progress"):
             error = Fault('wrong_execution_container' if str(exc)=='wrong_execution_container'
@@ -375,6 +406,8 @@ def request(endpoint, batch, mode, **fields):
         error = Fault("trial_unconfirmed_query_original")
         if hasattr(exc, "transport_code"):
             error.transport_code = exc.transport_code
+        if hasattr(exc, "failure_hop"):
+            error.failure_hop = exc.failure_hop
         raise error from exc
     end = time.time_ns()//1_000_000
     need(type(row) is dict and all(row.get(k) == v for k, v in ids.items()), "trial_binding_changed")
@@ -383,10 +416,13 @@ def request(endpoint, batch, mode, **fields):
     if mode == 'observe':
         need(row.get('nonce') == packet['nonce'] and row.get('schema') == 'bridge-inspection/1'
              and row.get('submitted') is False and row.get('reservation') is False, 'inspection_receipt_changed')
-        row['query_ms'] = round((time.monotonic()-mono)*1000)
-        row['gpu']['sample_age_upper_ms'] = row['query_ms']
-        row['gpu']['fresh_for_decision'] = row['query_ms'] < 5000 and row['gpu']['state'] == 'observed'
-        if row['query_ms'] >= 5000:
+        sent, _ = dispatch.maintenance.sample_start(mono, start/1000)
+        done = time.monotonic()
+        row['query_ms'] = round((done-mono)*1000)
+        age = round((done-sent)*1000)
+        row['gpu']['sample_age_upper_ms'] = age
+        row['gpu']['fresh_for_decision'] = age < 5000 and row['gpu']['state'] == 'observed'
+        if age >= 5000:
             expire_budget(row.get("resources", {}))
     if mode == "status" and row.get("state") == "verified":
         row["verified_at"] = end // 1000
@@ -416,11 +452,30 @@ def capacity(row, kind):
     return budget.get("state") == "verified" and budget.get("cpu_trial" if kind == "cpu" else "ouro") is True
 
 
-def select(samples, kind, cards):
-    for i, row in enumerate(samples):
-        if capacity(row, kind) and (kind == "cpu" or (row["slot"] and len(row["eligible"]) >= cards)):
-            return i
-    return None
+def preparation_cost(proof, sample, profile, collection):
+    """Only same-batch verified CPU measurements can influence a short-lived route."""
+    if not isinstance(proof, dict) or not isinstance(proof.get("timings"), dict):
+        return None
+    stamp, now = proof.get("observed_at"), sample.get("clock_ms")
+    cost = proof["timings"].get("prepare_ms")
+    if (proof.get("state") == "completed" and proof.get("weights_verified") is True
+            and proof.get("sha256") == profile["model"] and proof.get("torch") == profile["torch"]
+            and proof.get("collection") == collection and proof.get("rechecked") is True
+            and type(stamp) is type(now) is int and 0 <= now-1000*stamp < 300000
+            and type(cost) in (int, float) and 0 < cost <= 45000):
+        return cost
+
+
+def select(samples, kind, cards, queue_seconds=0):
+    eligible = [i for i, row in enumerate(samples) if capacity(row, kind)
+                and (kind == "cpu" or (row["slot"] and len(row["eligible"]) >= cards))]
+    if not eligible and kind == "ouro" and queue_seconds:
+        eligible = [i for i, row in enumerate(samples) if capacity(row, kind) and row["slot"]
+                    and row.get("possible_cards", 0) >= cards]
+    if not eligible:
+        return None
+    estimates = {i: samples[i].get("prepare_ms") for i in eligible}
+    return runtime.rank_preparation(eligible, estimates)[0]
 
 
 def cpu_ledger(root, review, op):
@@ -556,6 +611,31 @@ def delivery(args, registry, route, parser):
 
 
 def llm(args, registry, route, parser):
+    """An opt-in wait rechecks admission only. Never retry a submission or an unknown result."""
+    seconds = getattr(args, "wait_seconds", 0)
+    planning.integer(seconds, 0, 180)
+    need(not (seconds and args.status), "llm_status_cannot_wait")
+    if not seconds:
+        return llm_once(args, registry, route, parser)
+    deadline = time.perf_counter() + seconds
+    checks = 0
+    # Fixed backoff also bounds the number of samples if a clock stops advancing.
+    for delay in (5, 10, 20, 40, 60, None):
+        row = llm_once(args, registry, route, parser)
+        checks += 1
+        if (delay is None or row.get("query_only") is not False
+                or row.get("operation_id") != args.operation_id
+                or row.get("state") not in ("waiting_for_gpu", "waiting_for_capacity")
+                or row.get("submitted") is not False or row.get("permit_issued") is not False
+                or time.perf_counter()+delay >= deadline):
+            break
+        time.sleep(delay)
+        if time.perf_counter() >= deadline:
+            break
+    return dict(row, admission_checks=checks)
+
+
+def llm_once(args, registry, route, parser):
     """Resolve the reviewed declaration locally. No task-supplied command, path or backend."""
     need(args.state is None and registry is not None and registry.is_file()
          and re.fullmatch("[0-9]{8}-[a-z0-9]{1,16}", args.batch), "invalid_trial_request")
@@ -569,6 +649,9 @@ def llm(args, registry, route, parser):
     job = jobs[op]
     predict = job.get("task") == ouro.PREDICT
     fields = {"task", "cards", "targets", "model"}
+    if "queue_seconds" in job:
+        planning.integer(job["queue_seconds"], 1, 15)
+        fields.add("queue_seconds")
     need(set(job) == (fields | {"input_ids"} if predict else fields)
          and job["model"] == "Ouro-1.4B" and job["task"] in (ouro.TASK, ouro.PREDICT),
          "llm_unregistered_task")
@@ -576,12 +659,26 @@ def llm(args, registry, route, parser):
         ouro.token_params(job["input_ids"])
     planning.integer(job["cards"], 1, 2)
     targets = job["targets"]
-    need(type(targets) is list and 1 <= len(targets) <= 2 and targets[0] == args.target
+    observers = review.get("observers", {})
+    need(type(observers) is dict and type(targets) is list and 1 <= len(targets) <= 4-len(observers)
+         and targets[0] == args.target and not set(observers).intersection(targets)
          and all(gpu.label(t) in review["nodes"] for t in targets)
          and len(set(targets)) == len(targets), "llm_target_mismatch")
     record = safe_path(root / (op + ".json"))
     owner = args.target
     query = record.exists() or args.status
+    if args.status and not record.exists():
+        store = attempts.Store(root)
+        queue = store.get(attempts.checksum(["queued", op]))
+        need(queue is not None, "llm_no_local_intent")
+        need(queue["review"] == args.review_sha256 and type(queue["since_ns"]) is int
+             and 0 < queue["since_ns"] <= time.time_ns(), "trial_queue_changed")
+        need(store.get(attempts.checksum(["job", op])) is None and not record.exists(),
+             "trial_reconcile_original")
+        return dict(state="queued" if time.time()+150 <= review["until"] else "review_expired",
+                    operation_id=op, query_only=True, automatic_retry=False, submitted=False,
+                    permit_issued=False, queued_at_ns=queue["since_ns"],
+                    waited_ms=(time.time_ns()-queue["since_ns"])//1000000)
     if query:
         need(record.is_file(), "llm_no_local_intent")
         previous = gpu.load(record, 8192)
@@ -595,8 +692,9 @@ def llm(args, registry, route, parser):
         need(int(time.time()) + 150 <= review["until"], "trial_review_expired")
     command = Namespace(**dict(vars(args), target=owner, approve_sha256=review["pin"],
                                 mode="reconcile" if query else "ouro", cards=job["cards"],
-                                also_target=targets[1] if len(targets) == 2 else None,
-                                input_ids=job.get("input_ids")))
+                                also_target=targets[1] if len(targets) >= 2 else None,
+                                execution_targets=targets,
+                                queue_seconds=job.get("queue_seconds", 0), input_ids=job.get("input_ids")))
     primary = connect(command, registry, route, parser, owner)
     row = coordinate(command, primary, registry, route, parser)
     if row["state"] not in ("waiting_for_gpu", "waiting_for_capacity"):
@@ -604,6 +702,66 @@ def llm(args, registry, route, parser):
     if row["state"] == "completed":
         row["reference_verified"] = not predict or job["input_ids"] == list(ouro.IDS)
     return dict(row, automatic_retry=False, query_only=query)
+
+
+def discover(routes, readers, probe, kind, cards):
+    """Only read jobs run concurrently. No worker may grant, launch or write the ledger."""
+    samples = [dict(target=cfg["target"], eligible=[], unavailable="deadline")
+               for cfg, _ in routes]
+    reports = {cfg["target"]: "pending" for cfg, _ in readers}
+    transient = {"timeout", "connection_closed", "connection_unavailable", "ssh_banner_timeout",
+                 "ssh_banner_closed", "ssh_proxy_forward_failed", "ssh_maxstartups"}
+
+    def observe(endpoint):
+        cfg, _ = endpoint
+        row = request(endpoint, cfg["batch"], "observe", pin=cfg["pin"],
+                      model=None, collection="models", headers=False, kv=None)
+        return row["gpu"]["state"]
+
+    cutoff = time.perf_counter() + 9
+
+    def bounded(fn, item):
+        token = dispatch.DISCOVERY_DEADLINE.set(cutoff)
+        try:
+            return fn(item)
+        finally:
+            dispatch.DISCOVERY_DEADLINE.reset(token)
+
+    executor = ThreadPoolExecutor(max_workers=4)
+    try:
+        until = cutoff
+        pending = {executor.submit(bounded, probe, item): i for i, item in enumerate(routes)}
+        pending.update({executor.submit(bounded, observe, item): item[0]["target"] for item in readers})
+        while any(type(i) is int for i in pending.values()):
+            done, _ = wait(pending, timeout=max(0, until-time.perf_counter()), return_when=FIRST_COMPLETED)
+            if not done:
+                break
+            for future in done:
+                i = pending.pop(future)
+                try:
+                    value = future.result()
+                except Fault as exc:
+                    if str(exc) not in transient:
+                        raise
+                    if type(i) is int:
+                        samples[i]["unavailable"] = str(exc)
+                    else:
+                        reports[i] = str(exc)
+                    continue
+                if type(i) is str:
+                    reports[i] = value
+                    continue
+                samples[i] = value
+                # Give near-simultaneous results a short tie-break window. Never
+                # wait for a slow peer to finish before dispatching a ready group.
+                if (select([value], kind, cards) is not None
+                        and time.perf_counter() < value["ready_until"]):
+                    until = min(until, time.perf_counter()+.15)
+                elif capacity(value, kind) and time.perf_counter()+.25 < value["ready_until"]:
+                    until = min(until, value["ready_until"]-.25)
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+    return samples, reports
 
 
 def coordinate(args, primary, registry, route, parser):
@@ -638,13 +796,31 @@ def coordinate(args, primary, registry, route, parser):
     else:
         need(not path.exists() and args.cards in (1, 2), "trial_reconcile_original")
         routes = [primary]
-        if args.also_target:
-            need(args.also_target in review["nodes"] and args.also_target != args.target,
-                 "trial_invalid_peer")
-            routes.append(connect(args, registry, route, parser, args.also_target))
+        peers = getattr(args, "execution_targets", [])[1:] or ([args.also_target] if args.also_target else [])
+        for peer in peers:
+            need(peer in review["nodes"] and peer != args.target, "trial_invalid_peer")
+            routes.append(connect(args, registry, route, parser, peer))
+        readers = []
+        if args.action == "gpu-llm":
+            for label, checksum in review.get("observers", {}).items():
+                read = Namespace(**dict(vars(args), action="gpu-inspect"))
+                endpoint = connect(read, registry, route, parser, label)
+                need(endpoint[0].get("scope") == "inspection_only"
+                     and attempts.checksum(endpoint) == checksum, "trial_observer_changed")
+                readers.append(endpoint)
         targets = [cfg["target"] for cfg, _ in routes]
-        need(len({cfg["node"] for cfg, _ in routes}) == len(routes)
-             and len({cid for _, cid in routes}) == len(routes), "trial_duplicate_endpoint")
+        all_routes = routes + readers
+        need(len({cfg["node"] for cfg, _ in all_routes}) == len(all_routes)
+             and len({cid for _, cid in all_routes}) == len(all_routes), "trial_duplicate_endpoint")
+        queued = None
+        if args.action == "gpu-llm":
+            key = attempts.checksum(["queued", op])
+            queued = book.store.get(key)
+            if queued is None:
+                queued = dict(review=args.review_sha256, since_ns=time.time_ns())
+                book.store.put(key, queued)
+            need(queued["review"] == args.review_sha256 and 0 < queued["since_ns"] <= time.time_ns(),
+                 "trial_queue_changed")
         name = f"{args.mode}-{args.cards}"
         def verify(item):
             check = request(item, args.batch, "status", pin=pin)
@@ -653,37 +829,47 @@ def coordinate(args, primary, registry, route, parser):
             if recover:
                 need(not any(k in check for k in ("cpu-1","cpu-2")) and check.get("proofs")=={},
                      "cpu_collision_unproven")
+            return check.get("prepare")
 
         def probe(item):
+            proof = verify(item)
             start = time.monotonic()
-            return dict(request(item, args.batch, "probe", pin=pin), deadline=start + pool.MAX_SNAPSHOT_AGE)
-
-        if len(routes) > 1:
-            with ThreadPoolExecutor(max_workers=2) as executor:
-                list(executor.map(verify, routes))
-                samples = list(executor.map(probe, routes))
-        else:
-            for item in routes:
-                verify(item)
-            samples = [probe(item) for item in routes]
-        for sample in samples:
+            ready_until = time.perf_counter() + pool.MAX_SNAPSHOT_AGE
+            sample = dict(request(item, args.batch, "probe", pin=pin),
+                          deadline=start + pool.MAX_SNAPSHOT_AGE, ready_until=ready_until)
+            need(sample["target"] == item[0]["target"], "trial_binding_changed")
             cfg = review["nodes"][sample["target"]]
             need(sample["exists"] and sample["driver"] == cfg["driver"]
                  and sample["torch"] == review["profile"]["torch"], "trial_node_changed")
+            if args.mode == "ouro":
+                sample["prepare_ms"] = preparation_cost(proof, sample, review["profile"], cfg["collection"])
+            return sample
+
+        samples, reports = discover(routes, readers, probe, args.mode, args.cards)
         stale = []
         now_mono = time.monotonic()
         for sample in samples:
+            if "unavailable" in sample:
+                continue
             if now_mono >= sample["deadline"]:
                 stale.append(sample["target"])
                 sample["eligible"] = []
                 expire_budget(sample)
-        index = select(samples, args.mode, args.cards)
-        observed = {s["target"]: None if s["target"] in stale else s["eligible"] for s in samples}
+        queue_seconds = getattr(args, "queue_seconds", 0)
+        index = select(samples, args.mode, args.cards, queue_seconds)
+        observed = {s["target"]: None if s["target"] in stale or "unavailable" in s else s["eligible"]
+                    for s in samples}
+        decision = dict(observers=reports,
+                        unavailable={s["target"]:s["unavailable"] for s in samples if "unavailable" in s},
+                        estimates_ms={s["target"]:s.get("prepare_ms") for s in samples})
+        if queued:
+            decision.update(queued_at_ns=queued["since_ns"],
+                            waited_ms=(time.time_ns()-queued["since_ns"])//1000000)
         if index is None:
             state = "waiting_for_gpu" if any(capacity(s, args.mode) for s in samples) else "waiting_for_capacity"
             return dict(state=state, observed=observed, expired_targets=stale, operation_id=op,
                         admission={s["target"]: s.get("admission") for s in samples},
-                        permit_issued=False, submitted=False)
+                        decision=decision, permit_issued=False, submitted=False)
         chosen = routes[index]
         target = targets[index]
         cfg = review["nodes"][target]
@@ -693,8 +879,10 @@ def coordinate(args, primary, registry, route, parser):
                     profile=review["profile"], collection=cfg["collection"], offset=samples[index]["offset_ms"])
         if getattr(args, "input_ids", None) is not None:
             spec["input_ids"] = args.input_ids
+        if queue_seconds:
+            spec["queue_seconds"] = queue_seconds
         record = dict(target=target, review=args.review_sha256, operation_id=op, spec=spec,
-                      observed=observed, endpoint=attempts.checksum(chosen))
+                      observed=observed, decision=decision, endpoint=attempts.checksum(chosen))
     need(record["endpoint"] == attempts.checksum(chosen), "trial_endpoint_changed")
     spec = record["spec"]
     target = record["target"]
@@ -704,6 +892,7 @@ def coordinate(args, primary, registry, route, parser):
     policy = attempts.Registration(attempts.checksum(job), spec["cards"])
     if args.mode != "reconcile":
         need(book.status(job,policy) == dict(state="waiting",generation=0), "trial_reconcile_original")
+        need(time.perf_counter() < samples[index]["ready_until"], "trial_sample_expired")
         planning.persist(path, record)
         book.grant(job, policy, target, now=now, until=now+90, expected_generation=0)
     status = attempts.Authority(root).status(job, policy)
@@ -738,7 +927,8 @@ def coordinate(args, primary, registry, route, parser):
     final = book.acknowledge(job, policy, ticket, node)
     need(final["receipt"] == receipt, "trial_conflicting_receipt")
     return dict({k:v for k,v in result.items() if k != "receipt"}, observed=record["observed"],
-                attempt_id=ticket["attempt_id"], acknowledged=True, reason=receipt["reason"])
+                decision=record.get("decision"), attempt_id=ticket["attempt_id"],
+                acknowledged=True, reason=receipt["reason"])
 
 
 def prepare_only(args, registry, primary):
@@ -752,8 +942,22 @@ def prepare_only(args, registry, primary):
     node = review["nodes"][args.target]
     need(node["operation_id"]==op, "unregistered_ram_check")
     path = safe_path(root / ("prepare-"+op+".json"))
-    need(not path.exists(),"trial_reconcile_original")
-    planning.persist(path,dict(target=args.target,operation_id=op,review=args.review_sha256))
+    intent = dict(target=args.target,operation_id=op,review=args.review_sha256)
+    expected = getattr(args,"confirm_unstarted_prepare",None)
+    if expected is None:
+        need(not path.exists(),"trial_reconcile_original")
+        planning.persist(path,intent)
+    else:
+        # The remote program must exclusively persist prepare-intent BEFORE opening weights.
+        # This path never applies to GPU launches, a pending intent, or a partial inventory.
+        code = "prepare_not_proven_unstarted"
+        need(re.fullmatch("[0-9a-f]{64}", expected) and path.is_file()
+             and gpu.load(path,4096)==intent and time.time()-path.stat().st_mtime>105, code)
+        current = request(primary,args.batch,"status",pin=review["pin"])
+        need(current.get("state")=="verified" and current.get("inventory")==expected
+             and current.get("records")==["bundle.json","tests.json"] and "prepare" not in current
+             and current.get("tests",{}).get("state")=="passed" and current.get("proofs")=={}
+             and int(time.time())+60<=review["until"], code)
     row = request(primary,args.batch,"prepare",pin=review["pin"],operation_id=op,review=args.review_sha256,
                   profile=review["profile"],collection=node["collection"],driver=node["driver"])
     need(row["operation_id"]==op and row["review"]==args.review_sha256 and row["gpu_started"] is False
@@ -761,6 +965,7 @@ def prepare_only(args, registry, primary):
          "prepare_receipt_changed")
     if row["state"]=="completed":
         need(row["sha256"]==review["profile"]["model"] and row["tensors"]==len(ouro.layout())
+             and row["hits"]==row["loads"]==1 and row["cache_entries_after_release"]==0
              and row["weights_verified"] is row["ram_image_loaded"] is row["rechecked"] is True,
              "prepare_receipt_changed")
     return row
@@ -769,6 +974,8 @@ def prepare_only(args, registry, primary):
 def run(args, registry, route, parser):
     primary = connect(args, registry, route, parser, args.target)
     mode, pin = args.mode, args.approve_sha256
+    need(getattr(args,"confirm_unstarted_prepare",None) is None or mode=="prepare",
+         "prepare_recovery_scope")
     if mode == "probe":
         return request(primary, args.batch, mode)
     if mode == "status":
