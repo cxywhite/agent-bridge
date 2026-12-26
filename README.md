@@ -1,20 +1,34 @@
 # Agent Bridge
 
-Agent Bridge is a lightweight tool for one person or a small team to delegate work from Windows or Linux to a paired machine, follow the original request across reconnects and verify the files that come back. An optional GPU scheduler helps the same owner plan experiments on shared nodes while keeping observation, authorization, execution and reconciliation separate.
+Agent Bridge helps you delegate experiments and other work to remote agents, continue a task across sessions, and recover its recorded status after a disconnect.
+
+Built for personal use on Windows and Linux, it combines paired communication with optional GPU scheduling for shared machines. Routine routing, resource checks and reconciliation use deterministic code; agents handle the task itself and unfamiliar failures.
 
 [Command guide](docs/usage.md) · [Project status](docs/project-status.md) · [Architecture](docs/architecture.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Report an issue](CONTRIBUTING.md#report-an-issue)
 
-## What users can do
+## One task, from request to checked result
 
-The project keeps three paths visible so a first-time user can choose the smallest one that fits the task.
+Ask a paired agent to summarize approved notes, follow up in the same conversation, and retrieve a new report through the file channel. If the connection closes while waiting, query the original operation ID to recover the recorded status. Check the report's transfer receipt separately from the agent's answer.
 
-| I need to… | Start here | Evidence and limits |
+```mermaid
+flowchart TD
+    Ask["Delegate a task"] --> Reply["Check the reply and task state"]
+    Ask --> Lost["Connection interrupted"]
+    Lost --> Query["Query the original operation ID"]
+    Query -->|Completed turn| Reply
+    Query -->|Still unknown| Hold["Preserve ID and reconcile"]
+    Reply -->|Task ready to continue| Follow["Follow up in the same conversation"]
+    Follow --> File["Retrieve the report and verify its receipt"]
+```
+
+Follow the [task walkthrough](docs/usage.md#walk-through-one-task) for commands and expected states. This is an illustrative workflow; the [evidence map](docs/project-status.md#capability-map) identifies its offline checks and the limits of public verification.
+
+| I need to… | Start here | What to check |
 | --- | --- | --- |
-| Send a task and continue the same conversation | [Messages and native IDs](docs/usage.md#messages) | Reuse the original operation ID after a disconnect. A result reported by an agent still needs independent artifact checks. |
-| Move a file and verify it arrived | [Transfer progress](docs/usage.md#track-and-resume-an-upload) | Message and file channels are separate. Resume only the original transfer after checking its manifest and sender state. |
+| Continue a task from another chat | [Task history and IDs](docs/usage.md#which-id-to-keep) | Find the original task; a follow-up uses a new operation ID in the same conversation. |
+| Recover after a disconnect | [Recovery decisions](docs/usage.md#recover-after-a-disconnect) | Query or wait on the original ID; an unknown result is not a reason to resubmit. |
+| Move a file and verify it arrived | [Transfer progress](docs/usage.md#track-and-resume-an-upload) | Check the transfer manifest and final receipt independently of the message. |
 | Inspect or schedule a GPU task | [GPU guide](docs/gpu.md) | Observation and planning do not reserve a device. Execution requires a reviewed permit and a separately deployed node component. |
-
-The public repository contains generic source, documentation, synthetic fixtures and bounded examples. Private routes, credentials, conversations, logs, deployment records and physical paths stay in the local runtime.
 
 ## Start offline
 
@@ -27,16 +41,11 @@ python -I -B tests/run.py
 
 These commands make no network connections. Tests keep their synthetic fixtures and use private named pipes on Windows or local abstract Unix sockets on Linux.
 
-The current offline suite is the shortest reproducible project check. A successful run reports the number of tests and the platform-specific skips. GitHub Actions repeats the same command on Ubuntu and Windows with Python 3.10 and 3.12.
-
-```text
-Ran 383 tests
-OK
-```
+The suite reports its test count, failures and platform-specific skips. GitHub Actions uses the same command on Ubuntu and Windows with Python 3.10 and 3.12. See [versioned results](docs/project-status.md#recorded-verification) rather than treating a sample count as the expected output for every checkout.
 
 ## Check an existing pairing
 
-The operator provides a private `.local/registry.json` for the source entry point. Replace `demo` with the registered local label.
+For an existing pairing, the maintainer supplies the private route configuration, target label and permitted task/file scope. From the repository root, replace `demo` with that label.
 
 ```sh
 python -I -B bridge.py --target demo check
@@ -44,24 +53,13 @@ python -I -B bridge.py --target demo check
 
 `check` verifies local files and bindings. Missing configuration produces an error. A successful check says nothing about remote availability or permission to run a job.
 
-For a task result, continue with [wait events](docs/usage.md#interpret-a-wait) and [PowerShell readback](docs/usage.md#read-task-results-on-windows). For a new node, use [read-only inspection](docs/observation.md) before any experiment. The [scheduler design](docs/scheduler-design.md) and [rollout guide](docs/release.md) describe boundaries and proposed extensions.
+Callers can then follow the [task walkthrough](docs/usage.md#walk-through-one-task). Provisioning a new pairing is a maintainer task: this checkout does not install a receiver or create trust automatically. See [architecture](docs/architecture.md) and [rollout](docs/release.md) for those dependencies.
 
 ## How work moves
 
-```mermaid
-flowchart LR
-    User["Windows or Linux CLI"] --> Route["Verified local pairing"]
-    Route --> Msg["Message channel"]
-    Route --> Data["File channel"]
-    Msg --> Turn["Agent reply and task state"]
-    Data --> Receipt["Verified transfer receipt"]
-    Turn --> Review["Check results and evidence"]
-    Receipt --> Review
-```
+Local agents such as Codex can invoke the CLI to delegate to a paired receiver, including an independently provisioned DSH receiver. Windows routes reuse pinned clients and existing records. Linux adapters call registered directory, mailbox, reverse-delegation or incremental-transfer clients. Both platforms also support a separately provisioned v2 client. Available commands depend on the pairing; see the [command matrix](docs/usage.md).
 
-Windows routes reuse pinned clients and existing records. Linux adapters call registered directory, mailbox, reverse-delegation or incremental-transfer clients. Both platforms also support a separately provisioned v2 client. The repository excludes identities, private routes, message history, inboxes and remote service installers.
-
-**After a disconnect**, keep the native receipt. Query the original operation, message or transfer ID on the same route. If delivery is uncertain, stop new submissions. Verify artifact contents separately, even when the agent reports success.
+Messages and files use separate channels. Private routes, credentials, conversations, raw logs and deployment records stay local. Recovery reads recorded state; it does not by itself establish that an arbitrary external experiment executed exactly once.
 
 ## Optional GPU scheduling
 
@@ -77,4 +75,4 @@ Ordinary messaging and transfers do not start node components. See [scheduler mo
 
 ## Current status
 
-The [project status page](docs/project-status.md) separates behavior that is reproduced by the current test and CI paths from behavior that is documented as a design proposal. In particular, routine scheduling is deterministic, while cross-host global queues, automatic reassignment and unattended multi-node execution remain outside the current client path.
+The [project status page](docs/project-status.md) links capabilities to specific checks and recorded versions. Offline regressions, live node acceptance and design proposals have separate evidence requirements. Cross-host global queues and automatic reassignment remain outside the current client path.

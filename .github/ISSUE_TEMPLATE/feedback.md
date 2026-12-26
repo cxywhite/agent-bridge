@@ -28,7 +28,7 @@ real IDs, session content and full logs. Report sensitive security issues privat
 <!-- Give at least one verifiable example. Include compatibility, permissions and duplicate-delivery guarantees where relevant. -->
 
 ## Reproduction result
-<!-- Mark reproduced, not reproduced, blocked or unknown. Include the original operation ID when a result is uncertain. -->
+<!-- Mark reproduced, not reproduced, blocked or unknown. Keep the original operation ID locally for reconciliation; use a consistent placeholder such as op-1 in this report. -->
 
 ## Additional information (optional)
 <!-- Mention previous attempts, alternatives, related issues and open questions. Omit this section if unused. -->

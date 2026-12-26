@@ -11,6 +11,95 @@ Start with `python -I -B bridge.py --target demo check`. Replace `demo` with a r
 | Wait | wait | wait | wait | peer-wait |
 | Files | upload, transfer-status, resume-transfer, publish-result, link-artifact, download | plan-transfer, transfer-status, resume-transfer | Same as directory | Separate authorized data channel |
 
+## Walk through one task
+
+This PowerShell walkthrough is for an existing Windows compatibility or generic v2 pairing with structured messages and result publication enabled. Start in the repository root with Python 3.10+. The maintainer supplies a target label, authorized task/result scope and an approved local download parent. Check the command matrix above for other backends. A new checkout alone cannot provision these dependencies.
+
+The notes below are synthetic input, not a recorded live demonstration. Run each step separately and inspect its receipt before proceeding. Replace `demo` with the registered label. Existing pairings do not use `--state`.
+
+**1. Check the pairing and existing task history.** Use a distinct, stable chat context. If a matching task already exists, query its operation before deciding whether a new instruction is needed.
+
+```powershell
+$target = 'demo'
+$context = $env:CODEX_THREAD_ID
+if ([string]::IsNullOrWhiteSpace($context)) { throw 'Set a stable chat context before proceeding' }
+python -I -B bridge.py --target $target check
+if ($LASTEXITCODE -ne 0) { throw 'Local pairing check failed' }
+python -I -B bridge.py --target $target tasks --context $context --project demo --task notes-review
+if ($LASTEXITCODE -ne 0) { throw 'History query failed; do not infer an empty history' }
+```
+
+`check` verifies local bindings. A successful history query returns an array; `[]` means no match. Neither result establishes that a remote experiment is permitted or that the agent has completed any work.
+
+**2. Submit one instruction and read its recorded outcome.** Allocate the UUID once and retain it locally along with the target, context, project and task. Do not regenerate it after an error or reconnect.
+
+```powershell
+$firstId = [guid]::NewGuid().ToString()
+python -I -B bridge.py --target $target ask --context $context --project demo --task notes-review --operation-id $firstId --text 'Summarize these sample notes in one sentence: run A passed; run B needs a configuration check. Use no tools and change no files.'
+if ($LASTEXITCODE -ne 0) { throw 'Inspect the error and reconcile firstId before any new submission' }
+python -I -B bridge.py --target $target wait --operation-id $firstId --timeout 45
+if ($LASTEXITCODE -ne 0) { throw 'Query failed; retain firstId for reconciliation' }
+```
+
+A submission receipt may still be `running`. For the successful path, expect `status=agent_completed`, then inspect `task_result.state` and `task_result.summary`. An elapsed wait or a completed agent turn is not itself task success. See [wait interpretation](#interpret-a-wait) and [Windows result readback](#read-task-results-on-windows).
+
+**3. Follow up after the first turn completes.** If creating a new report is within this pairing's authorized scope, send only the additional instruction. The new operation inherits the original conversation and routing.
+
+```powershell
+$followId = [guid]::NewGuid().ToString()
+python -I -B bridge.py --target $target continue-task --from-operation $firstId --operation-id $followId --text 'Using the prior sample notes, suggest two next steps. Save them as a new report.md in your authorized result directory. Stop if creation is not permitted or the file already exists; do not overwrite anything.'
+if ($LASTEXITCODE -ne 0) { throw 'Reconcile followId before any further instruction' }
+python -I -B bridge.py --target $target wait --operation-id $followId --timeout 45
+if ($LASTEXITCODE -ne 0) { throw 'Query failed; retain followId for reconciliation' }
+```
+
+Expect the same `conversation_id` and a different `operation_id` where these fields are exposed. A reported artifact is still `agent_reported`, not a verified local file. If the receiver reports `auth_required`, `input_required` or failure, resolve that outcome before proceeding. Reusing the conversation does not prove model-cache hits or token savings.
+
+**4. Retrieve the authorized report.** After checking the successful reply, set `$resultPath` to its approved relative result path and `$destination` to a new absolute directory beneath an existing allowlisted local parent. A name supplied by an agent is a candidate to review, not permission to fetch an arbitrary path. This step requires the pairing's result-publication capability.
+
+```powershell
+$transferId = [guid]::NewGuid().ToString()
+python -I -B bridge.py --target $target publish-result --relative-path $resultPath --transfer-id $transferId --operation-id $followId
+if ($LASTEXITCODE -ne 0) { throw 'Check the original transfer and operation before proceeding' }
+python -I -B bridge.py --target $target transfer-status --transfer-id $transferId
+if ($LASTEXITCODE -ne 0) { throw 'Transfer status unavailable; retain transferId' }
+```
+
+Confirm `status=verified`, the original transfer ID and the expected files in its manifest. Then download into the reviewed destination:
+
+```powershell
+python -I -B bridge.py --target $target download --transfer-id $transferId --destination $destination
+if ($LASTEXITCODE -ne 0) { throw 'Inspect the retained destination and original receipt' }
+```
+
+Success returns `status=download_verified`, file and byte totals, and saves `transfer-receipt.json` in the destination. The client checks chunk digests, file sizes and complete file hashes. This verifies transfer integrity, not whether the report's conclusions are correct. An interrupted generic download retains its partial directory and will refuse to overwrite it; inspect it before choosing any separately approved new destination.
+
+### Which ID to keep
+
+| Identifier | Purpose | When it changes |
+| --- | --- | --- |
+| Target | Selects the registered pairing and its records. | Only for a distinct, explicitly chosen route; not for recovery. |
+| Context, project, task | Finds a task across local chats. For v2, the pairing and this tuple determine the conversation. | For genuinely different work. In a new chat, search with the original context when continuing existing work. |
+| Conversation ID | Keeps the remote dialogue together. | A new conversation; native mailbox callers supply it explicitly. |
+| Operation ID | Identifies one instruction and its status. | Every new instruction, including a follow-up. Queries and waits retain it. |
+| Transfer ID | Binds a file transfer to its plan and manifest. | New content or a new transfer. Upload resumption retains the original ID. |
+
+To continue from another local chat, use [filtered history](#find-tasks-for-the-current-chat) with the saved original context/project/task. Select and query the appropriate operation, then use `continue-task --from-operation` for the next instruction. Native mailbox `request_id` values follow the backend-specific rule below; do not substitute the client operation ID.
+
+### Recover after a disconnect
+
+For the walkthrough, use `query --operation-id $followId` or `wait --operation-id $followId --timeout 45` on the same target. Keep `$firstId` instead if that was the interrupted operation. These actions inspect existing work; they do not send another instruction.
+
+| Recorded outcome | Next action |
+| --- | --- |
+| Wait timed out; task still running | Wait or query the original operation. A timeout does not cancel it. |
+| `agent_completed` | Inspect the task state, individual checks and artifacts before continuing. |
+| `execution_unknown`, missing receipt or query failure | Preserve the original ID and reconcile the existing records. Do not retry as a new operation or change nodes. |
+| Publication reply lost | Query the original transfer ID. Task completion and artifact publication are separate outcomes. |
+| Upload paused or disconnected | Query the original transfer and follow the [resume conditions](#track-and-resume-an-upload). |
+
+Recovery establishes the state in the available records. Proving the execution count of an external job additionally requires that job's durable execution evidence.
+
 ## Messages
 
 **v2.** Try `ask --context sample --project demo --task summary --task-file examples/task.json`. Use a stable identifier for the current chat in place of `sample`. Continue a finished task with `continue-task --from-operation <original-id> --text <update>`. Each new instruction gets a new operation ID. If the outcome is uncertain, use `query --operation-id <original-id>` or `wait --operation-id <original-id>`.

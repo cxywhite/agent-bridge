@@ -39,10 +39,10 @@ Review each public file before release. The project has no specified open-source
 
 Use an independent branch and keep the change easy to review. The pull request should describe the user problem, the resulting behavior and the evidence that supports the claim. Keep implementation details in the linked files and keep private site evidence in the local maintenance record.
 
-- State whether the change is `observed`, `reproduced`, `source-backed` or `proposed`.
-- Link the shortest user path, the relevant architecture section and the recovery path.
-- Update examples, links, anchors, diagrams and the public file allowlist together.
-- Run `python -I -B tests/run.py` and record the exact result and platform-specific skips.
+- State the [evidence scope](docs/project-status.md#evidence-scope): source inspection, offline regression, live verification or design proposal. Include the tested version and limits.
+- Link the affected user path; include architecture and recovery details when the change affects them.
+- Check changed examples, links, anchors and diagrams. Update the public file allowlist when adding a release file.
+- For code changes, run `python -I -B tests/run.py` and record the exact result and platform-specific skips. For documentation-only changes, validate affected links, examples and claims; explain any additional checks needed.
 - Check the complete diff, filenames, metadata, commit message and generated release manifest for private paths, credentials, routes, logs and session data.
 - Preserve existing history and recovery records. Do not reset, clean, force-push or replace a unique copy.
 
@@ -50,12 +50,12 @@ The repository includes a [pull request template](.github/pull_request_template.
 
 ## Public release review
 
-Review the project from four roles before publishing a meaningful change.
+Scale review to the change. These four perspectives are useful for a substantial release; they do not require four reviewers, agents or model calls. A small documentation correction may need only the relevant checks.
 
 1. **First-use review.** Start from the README with no conversation context. Follow one complete path from command to result and recovery.
 2. **Visual review.** Check that diagrams and images explain the surrounding text, that static first frames are readable and that research figures keep units and conditions clear.
 3. **Content and integrity review.** Check versions, links, anchors, examples, capability labels, evidence scope, data ranges and release files.
-4. **Independent challenge review.** Look for claims that mix implemented and proposed behavior, missing denominators, unreproducible demonstrations, incorrect navigation and private information.
+4. **Challenge the claims.** Look for claims that mix implemented and proposed behavior, missing denominators, unreproducible demonstrations, incorrect navigation and private information. Seek an independent review when the impact warrants it.
 
 Record repeated comments, historical notes, conditional risks and confirmed defects separately. A review count is not a defect count.
 

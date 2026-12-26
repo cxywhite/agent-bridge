@@ -157,7 +157,7 @@ The caller waits synchronously for the group to finish. Locks remain held throug
 
 ## Short tests in an isolated batch
 
-Only authorized Windows maintainers should use [gpu-trial](../src/agent_bridge/scheduler/field.py). Specify a bound target, `--batch` and `--mode` each time. A batch name contains an eight-digit date, a hyphen and 1 to 16 lowercase letters or digits. Each container has a separate private test directory assigned to that batch. Check both ends' task records, space, authorization and current branch first. The client verifies the container, deployment manifest, non-mounted directory and file identities.
+Only authorized Windows maintainers should use [gpu-trial](../src/agent_bridge/scheduler/field.py). Specify a bound target, `--batch` and `--mode` each time. A batch name contains an eight-digit date, a hyphen and 1 to 16 lowercase letters or digits. Each container has a separate private test directory assigned to that batch. The directory layout and local review location are fixed by the maintenance implementation; the CLI does not accept arbitrary replacement paths. Resolve them from the operator's private deployment record. Check both ends' task records, space, authorization and current branch first. The client verifies the container, deployment manifest, non-mounted directory and file identities.
 
 | Mode | Purpose |
 | --- | --- |

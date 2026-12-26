@@ -1,37 +1,50 @@
 # Project status and evidence map
 
-This page gives a short public view of what the current checkout can demonstrate. It keeps user-facing navigation separate from private routes, deployment records and site-specific test evidence.
+This page maps user-facing behavior to implementation and checks. A test's presence is not a passing result; recorded runs below identify the version and environment actually checked. Private node acceptance records remain local.
 
 ## Product boundary
 
-Agent Bridge provides paired messaging, resumable file transfer and receipt checks for a Windows or Linux client. The optional scheduler adds local observation, planning, admission and reconciliation for approved GPU work. The project is designed for personal use or a small team on shared machines, with low routine token use and explicit recovery by original ID.
+Agent Bridge provides paired messaging, resumable file transfer and receipt checks for a Windows or Linux client. The optional scheduler adds local observation, planning, admission and reconciliation for approved GPU work. The focus is personal experiment scheduling and resource use on shared machines, lightweight operation and minimal routine token cost. CLI/JSON calls are an interface through which agents can already use registered pairings; they do not establish which receiver or model is installed at a particular site.
 
-## Evidence labels
+## Evidence scope
 
-Use these labels in public documentation and release reviews.
+State how a claim was checked, with its version and limits.
 
-| Label | Meaning |
+| Scope | What it establishes |
 | --- | --- |
-| `observed` | The behavior was inspected in the current source or a controlled local run. |
-| `reproduced` | The behavior is covered by the project test entry point or a recorded CI job. |
-| `source-backed` | A public source, protocol or version record supports the statement, while the current environment may still need a separate check. |
-| `proposed` | The behavior is a design direction and is not enabled by the current client path. |
+| Source inspection | The named version contains a code path; execution has not been established by inspection alone. |
+| Offline regression | A recorded run passed the specified checks with synthetic inputs or local IPC. This does not verify a remote agent or GPU. |
+| Live verification | A recorded run used the named client, receiver and authorized workload. A single success does not establish repeatability or scale. |
+| Design proposal | The document describes intended behavior, not enabled functionality. |
 
-These labels describe evidence scope. They do not grant permission to access a route, start a node component or run an experiment.
+These scopes are not maturity scores. Keep implementation coverage, test outcomes and deployment state separate.
 
 ## Capability map
 
-| Area | Current state | Entry point | Boundary |
-| --- | --- | --- | --- |
-| Paired messages and original-ID recovery | `reproduced` | [Command guide](usage.md#messages) | Uses a registered pairing and keeps uncertain results on the original ID. |
-| File transfer, manifests and resume | `reproduced` | [Transfer guide](usage.md#track-and-resume-an-upload) | Transfer receipts require separate verification from agent prose. |
-| Windows and Linux local IPC | `reproduced` | [Architecture](architecture.md#messages-files-and-platform-adapters) | Receivers and private route configuration are deployed separately. |
-| GPU observation and snapshot freshness | `reproduced` | [Runtime guide](gpu-runtime.md#discover-observation-capabilities) | Observation does not reserve capacity or authorize execution. |
-| Offline queue and placement planning | `reproduced` | [GPU queue](gpu-queue.md) | Plans are local records. They do not provide a global cross-host queue. |
-| Reviewed Ouro inference path | `source-backed` | [GPU worker](gpu-worker.md#run-a-registered-inference-job) | Requires a separately authorized worker, reviewed weights and a bounded operation. |
-| Native vLLM, SGLang, KV-cache or SSD performance | `proposed` | [GPU worker verification scope](gpu-worker.md#verification-scope) | The custom Ouro handler cannot establish these framework results. |
-| Automatic cross-host reassignment and global scheduling | `proposed` | [Scheduler design](scheduler-design.md) | Requires an independently reviewed coordinator, ownership ledger and node deployment. |
-| Public release packaging and rollback checks | `reproduced` | [Release guide](release.md) | Builds are content-verified bundles. Runtime switching still requires an explicit maintenance decision. |
+| User path | Concrete check or implementation | Evidence boundary |
+| --- | --- | --- |
+| [Continue a task and query its original ID](usage.md#messages) | [Protocol tests](../tests/test_protocol.py): `test_structured_session_and_reconciliation` checks the same conversation, a distinct follow-up ID and two sends; `test_restart_never_repeats_an_unknown_operation` checks that an uncertain journal entry is not executed on restart. | Simulated peer and synthetic journal. These checks do not establish exactly-once execution of external experiments. |
+| [Transfer and verify a file](usage.md#files) | [Transfer tests](../tests/test_transfers.py): `test_pause_resume_download` resumes the original transfer, compares bytes and checks its saved receipt; invalid receipts are rejected before writing. | Synthetic bytes and an isolated receiver fixture, not a network throughput measurement. |
+| [Use Windows or Linux adapters](architecture.md#messages-files-and-platform-adapters) | [Platform tests](../tests/test_platforms.py): `test_real_local_ipc` uses real local IPC; native argument and target checks use mocks. | Local named pipe or Unix socket, not remote SSH or DSH acceptance. |
+| [Observe GPU candidates](gpu-runtime.md#discover-observation-capabilities) | [Readiness tests](../tests/test_readiness.py): fast results can arrive before a slow peer; expired snapshots are withheld; inspection cannot confer a group grant. | Synthetic node observations, not hardware availability or performance evidence. |
+| [Plan queues and placement](gpu-queue.md) | [Coordinator tests](../tests/test_coordinator.py) check queue age and unknown results; [placement tests](../tests/test_placement.py) check whole groups, budgets and competing bindings. | Isolated ledgers and offers. No permanent global scheduler is started. |
+| [Run the registered Ouro handler](gpu-worker.md#run-a-registered-inference-job) | [Handler source](../src/agent_bridge/scheduler/ouro.py) and [offline tests](../tests/test_ouro.py). | Requires a separately deployed worker, reviewed weights and authorization. Offline tests do not establish real inference success or model quality. |
+| [Package and select a client version](release.md) | [Release tests](../tests/test_release.py) check content, manifests and exclusions; [rollout tests](../tests/test_rollout.py) check selection history and locking. | Isolated files and ledgers, not a live service switch. |
+
+Automatic cross-host reassignment and a permanent global scheduler remain [design proposals](scheduler-design.md). Native vLLM/SGLang inference, KV-cache behavior and SSD performance have no verification claim here; the custom Ouro path cannot establish those results. See [verification scope](gpu-worker.md#verification-scope).
+
+## Recorded verification
+
+At commit [`bd219da`](https://github.com/cxywhite/agent-bridge/commit/bd219dab3a986bab758d774a276ac0b784281014), the [main CI run](https://github.com/cxywhite/agent-bridge/actions/runs/51823555179) and [feature CI run](https://github.com/cxywhite/agent-bridge/actions/runs/51823554803) passed their Windows/Ubuntu and Python 3.10/3.12 matrices. The main Ubuntu logs recorded:
+
+| Environment | Tests run | Passed | Skipped | Suite time (s) |
+| --- | ---: | ---: | ---: | ---: |
+| Ubuntu, Python 3.10 | 383 | 383 | 0 | 13.524 |
+| Ubuntu, Python 3.12 | 383 | 383 | 0 | 18.454 |
+
+These are offline suite results at that commit, not an application benchmark or evidence for later changes. Five cases skipped on Windows ran on Linux: four rollout locking/selection cases and the worker's fresh-recheck/release case. Use the linked job logs for the exact platform result.
+
+No public end-to-end live task demonstration is linked here yet. The README walkthrough explains intended use; it does not substitute for per-route acceptance records or a measured token-saving result.
 
 ## Verification path
 
@@ -48,7 +61,7 @@ For a release candidate, also check the following in the same checkout.
 1. Review the working-tree diff and the public file allowlist.
 2. Validate Markdown links, anchors, images and example formats.
 3. Record the commit, manifest digest, test result and any skipped platform-specific cases.
-4. Keep private routes, credentials, logs, physical paths and deployment snapshots outside the commit.
+4. Keep private routes, credentials, raw logs, site-specific paths and deployment snapshots outside the commit.
 5. If a result is uncertain, query the original operation or version before making a new attempt.
 
 ## Recovery and maintenance
