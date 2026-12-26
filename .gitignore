@@ -6,6 +6,11 @@
 !/.github/pull_request_template.md
 !/.github/workflows/
 !/docs/
+!/docs/assets/
+!/docs/assets/task-receipt.svg
+!/docs/assets/task-receipt-mobile.svg
+!/docs/index.md
+!/docs/getting-started.md
 !/docs/project-status.md
 !/examples/
 !/src/

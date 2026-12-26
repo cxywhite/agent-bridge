@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="580" viewBox="0 0 1200 580" role="img" aria-labelledby="title desc">
+  <title id="title">Lost connection. Same task.</title>
+  <desc id="desc">Illustrative workflow, not a live receipt or a product screenshot. Query the original operation ID after a disconnect. An example receipt separates a completed agent turn, an agent-reported task result, a verified report transfer, and GPU availability that has not been checked.</desc>
+  <rect width="1200" height="580" rx="24" fill="#0d1929"/>
+  <path d="M48 55h32m10 0h12" stroke="#66dec5" stroke-width="5" stroke-linecap="round"/>
+  <g font-family="Segoe UI, Arial, sans-serif">
+    <text x="116" y="62" fill="#bdcbd9" font-size="18" letter-spacing="1.5">WORK ACROSS MACHINES</text>
+    <text x="48" y="170" fill="#f4f7fb" font-size="60" font-weight="700" letter-spacing="-1.8">Lost connection.</text>
+    <text x="48" y="244" fill="#66dec5" font-size="60" font-weight="700" letter-spacing="-1.8">Same task.</text>
+    <text x="48" y="305" fill="#d0dbe7" font-size="24">Recover recorded state.</text>
+    <text x="48" y="341" fill="#d0dbe7" font-size="24">Check the work and files separately.</text>
+    <rect x="48" y="391" width="520" height="64" rx="12" fill="#17283b" stroke="#34475b"/>
+    <text x="70" y="431" fill="#91ead5" font-family="Consolas, monospace" font-size="23">query --operation-id op-1</text>
+    <text x="48" y="526" fill="#a9bbce" font-size="18">PERSONAL  /  LIGHTWEIGHT  /  TRACEABLE</text>
+    <rect x="624" y="36" width="540" height="508" rx="18" fill="#f8fafc"/>
+    <rect x="650" y="60" width="290" height="32" rx="6" fill="#e7edf4"/>
+    <text x="663" y="82" fill="#4e6075" font-size="17" font-weight="600">ILLUSTRATIVE RECEIPT</text>
+    <text x="650" y="137" fill="#12283b" font-size="32" font-weight="700">Experiment notes</text>
+    <text x="650" y="171" fill="#556679" font-size="21">Task op-1 · paired node-a</text>
+    <path d="M650 196h488" stroke="#dce4ec"/>
+    <text x="650" y="239" fill="#172c41" font-size="23" font-weight="600">Agent turn</text>
+    <rect x="977" y="212" width="160" height="36" rx="8" fill="#e3eaf4"/>
+    <text x="1057" y="237" text-anchor="middle" fill="#365571" font-size="18" font-weight="700">COMPLETED</text>
+    <path d="M650 266h488" stroke="#dce4ec"/>
+    <text x="650" y="304" fill="#172c41" font-size="23" font-weight="600">Task result</text>
+    <text x="650" y="334" fill="#556679" font-size="20">Reported by the agent</text>
+    <rect x="977" y="285" width="160" height="36" rx="8" fill="#fff0d5"/>
+    <text x="1057" y="310" text-anchor="middle" fill="#875609" font-size="18" font-weight="700">REPORTED</text>
+    <path d="M650 358h488" stroke="#dce4ec"/>
+    <text x="650" y="397" fill="#172c41" font-size="23" font-weight="600">report.md</text>
+    <text x="650" y="427" fill="#556679" font-size="20">Bytes + SHA-256 matched</text>
+    <rect x="977" y="378" width="160" height="36" rx="8" fill="#d8f4e9"/>
+    <text x="1057" y="403" text-anchor="middle" fill="#16664f" font-size="18" font-weight="700">VERIFIED</text>
+    <path d="M650 451h488" stroke="#dce4ec"/>
+    <text x="650" y="492" fill="#556679" font-size="21">GPU availability</text>
+    <text x="1137" y="492" text-anchor="end" fill="#556679" font-size="18" font-weight="700">NOT CHECKED</text>
+  </g>
+</svg>

@@ -1,6 +1,10 @@
 # Command guide
 
+[Getting started](getting-started.md) · [Documentation](index.md) · [Evidence](project-status.md)
+
 Start with `python -I -B bridge.py --target demo check`. Replace `demo` with a registered local pairing and append the action after the target. Help and `check` run offline. Other commands may connect or record receipts. Use them only for authorized work.
+
+Top-level help groups commands by task, files, resources and maintenance. For everyday messaging, begin with `check`, `tasks`, `ask`, `wait`, `query` and `continue-task`; inspect `capabilities` when the backend or supported format is unclear. Generic v2 capability discovery may connect. Command grouping changes only help presentation; existing arguments and JSON output remain unchanged.
 
 | Action | Registered v2 | Linux directory | Linux mailbox | Linux reverse |
 | --- | --- | --- | --- | --- |

@@ -54,7 +54,10 @@ def arguments(modes):
     report.add_argument("--observe", action="store_true", help="Refresh only the original batch inventory")
     receive.add_argument("--manifest-sha256", required=True)
     receive.add_argument("--destination", type=Path, required=True)
-    llm = modes.add_parser("gpu-llm", help="Run one reviewed inference or reconcile its original ID")
+    llm = modes.add_parser("gpu-llm", help="Run the registered Ouro forward check or query its original ID",
+                           description="Run one reviewed Ouro-1.4B forward pass on one or two GPUs "
+                           "on a single node. Requires a separately deployed worker and a pinned review. "
+                           "This is not a general model server. Use --status to reconcile the original ID.")
     llm.add_argument("--batch", required=True)
     llm.add_argument("--review-sha256", required=True)
     llm.add_argument("--operation-id", required=True)

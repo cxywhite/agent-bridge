@@ -1,34 +1,40 @@
 # Agent Bridge
 
-Agent Bridge helps you delegate experiments and other work to remote agents, continue a task across sessions, and recover its recorded status after a disconnect.
+**Personal experiment coordination across machines.**
 
-Built for personal use on Windows and Linux, it combines paired communication with optional GPU scheduling for shared machines. Routine routing, resource checks and reconciliation use deterministic code; agents handle the task itself and unfamiliar failures.
+Delegate work to remote agents, continue the same task from another chat, and recover recorded results after a disconnect. Inspect shared GPU resources and plan experiments through the same Windows or Linux entry point.
 
-[Command guide](docs/usage.md) · [Project status](docs/project-status.md) · [Architecture](docs/architecture.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Report an issue](CONTRIBUTING.md#report-an-issue)
+[Get started](docs/getting-started.md) · [Documentation](docs/index.md) · [Evidence](docs/project-status.md) · [Architecture](docs/architecture.md) · [Feedback](CONTRIBUTING.md#report-an-issue)
+
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/assets/task-receipt-mobile.svg">
+  <img src="docs/assets/task-receipt.svg" alt="Illustrative receipt: query the original task after a disconnect; distinguish an agent-reported result, a verified file transfer and GPU resources that were not checked." width="1200">
+</picture>
+
+*Illustrative workflow with synthetic values, not a live run or a screenshot of a built-in dashboard. [What the project has verified →](docs/project-status.md#recorded-verification)*
+
+| Keep the task together | Make results inspectable | Use resources deliberately |
+| --- | --- | --- |
+| Follow up in the original conversation; recover by the original operation ID. | Read task outcomes and verify file receipts separately. | Check fresh capacity, preserve queue age and review an experiment before execution. |
+
+Python 3.10+ · No third-party client runtime dependencies · Deterministic routine checks · Agents for tasks and unfamiliar failures
 
 ## One task, from request to checked result
 
-Ask a paired agent to summarize approved notes, follow up in the same conversation, and retrieve a new report through the file channel. If the connection closes while waiting, query the original operation ID to recover the recorded status. Check the report's transfer receipt separately from the agent's answer.
+1. **Delegate:** ask a paired agent to summarize approved experiment notes.
+2. **Continue:** find that task from another chat and ask for a report in the same conversation.
+3. **Recover:** if a reply is lost, query the original operation ID. Keep an unknown result open for reconciliation.
+4. **Verify:** retrieve the new report through the restricted file channel; check bytes and hashes independently of the agent's answer.
 
-```mermaid
-flowchart TD
-    Ask["Delegate a task"] --> Reply["Check the reply and task state"]
-    Ask --> Lost["Connection interrupted"]
-    Lost --> Query["Query the original operation ID"]
-    Query -->|Completed turn| Reply
-    Query -->|Still unknown| Hold["Preserve ID and reconcile"]
-    Reply -->|Task ready to continue| Follow["Follow up in the same conversation"]
-    Follow --> File["Retrieve the report and verify its receipt"]
-```
+The [complete walkthrough](docs/usage.md#walk-through-one-task) includes commands, expected states and failure handling. The [ID guide](docs/usage.md#which-id-to-keep) explains what stays the same and what changes for a follow-up.
 
-Follow the [task walkthrough](docs/usage.md#walk-through-one-task) for commands and expected states. This is an illustrative workflow; the [evidence map](docs/project-status.md#capability-map) identifies its offline checks and the limits of public verification.
+## Choose your starting point
 
-| I need to… | Start here | What to check |
-| --- | --- | --- |
-| Continue a task from another chat | [Task history and IDs](docs/usage.md#which-id-to-keep) | Find the original task; a follow-up uses a new operation ID in the same conversation. |
-| Recover after a disconnect | [Recovery decisions](docs/usage.md#recover-after-a-disconnect) | Query or wait on the original ID; an unknown result is not a reason to resubmit. |
-| Move a file and verify it arrived | [Transfer progress](docs/usage.md#track-and-resume-an-upload) | Check the transfer manifest and final receipt independently of the message. |
-| Inspect or schedule a GPU task | [GPU guide](docs/gpu.md) | Observation and planning do not reserve a device. Execution requires a reviewed permit and a separately deployed node component. |
+| Your situation | First step |
+| --- | --- |
+| Exploring the project | Run the [offline checks](#start-offline). They use synthetic fixtures, not remote agents. |
+| A maintainer has already paired your machines | [Check the pairing](#check-an-existing-pairing), then send one bounded task. |
+| Starting from unpaired machines | Review the [minimum deployment requirements](docs/getting-started.md#from-unpaired-machines). A receiver and trust configuration are separate dependencies. |
 
 ## Start offline
 
@@ -41,7 +47,7 @@ python -I -B tests/run.py
 
 These commands make no network connections. Tests keep their synthetic fixtures and use private named pipes on Windows or local abstract Unix sockets on Linux.
 
-The suite reports its test count, failures and platform-specific skips. GitHub Actions uses the same command on Ubuntu and Windows with Python 3.10 and 3.12. See [versioned results](docs/project-status.md#recorded-verification) rather than treating a sample count as the expected output for every checkout.
+GitHub Actions uses the same command on Ubuntu and Windows with Python 3.10 and 3.12. [Versioned results](docs/project-status.md#recorded-verification) record the counts and platform-specific skips.
 
 ## Check an existing pairing
 
@@ -53,26 +59,31 @@ python -I -B bridge.py --target demo check
 
 `check` verifies local files and bindings. Missing configuration produces an error. A successful check says nothing about remote availability or permission to run a job.
 
-Callers can then follow the [task walkthrough](docs/usage.md#walk-through-one-task). Provisioning a new pairing is a maintainer task: this checkout does not install a receiver or create trust automatically. See [architecture](docs/architecture.md) and [rollout](docs/release.md) for those dependencies.
+Next: [send a task and recover its result](docs/usage.md#walk-through-one-task). Existing pairings keep their original records and omit `--state`.
 
 ## How work moves
 
-Local agents such as Codex can invoke the CLI to delegate to a paired receiver, including an independently provisioned DSH receiver. Windows routes reuse pinned clients and existing records. Linux adapters call registered directory, mailbox, reverse-delegation or incremental-transfer clients. Both platforms also support a separately provisioned v2 client. Available commands depend on the pairing; see the [command matrix](docs/usage.md).
+Local agents such as Codex invoke the CLI; paired receivers, including independently provisioned DSH receivers, perform the delegated work. Windows and Linux adapters preserve existing route bindings and records. Available commands depend on the pairing. See [recommended paths](docs/architecture.md#choose-an-execution-path) and the [command matrix](docs/usage.md).
 
 Messages and files use separate channels. Private routes, credentials, conversations, raw logs and deployment records stay local. Recovery reads recorded state; it does not by itself establish that an arbitrary external experiment executed exactly once.
 
 ## Optional GPU scheduling
 
-The scheduler aims to start real work promptly, keep it running, and preserve queue age and reusable preparation after losing a race for capacity. Measure time from availability to first computation, submission to useful output, and the cost of repeating preparation.
+Resource efficiency is a core goal: start real work promptly, preserve queue age, and avoid repeating preparation when capacity changes. GPU components are opt-in and deployed independently of messaging.
 
 Routine sampling, placement and reconciliation use deterministic code. For unfamiliar failures, consult shared knowledge before asking an agent to interpret a short evidence summary. Reuse established model frameworks and existing connections where possible.
 
-1. Connect a node for [read-only observation](docs/observation.md) first. Validate communication, observation and execution separately.
-2. Use `gpu-plan` to plan a single-GPU task from local snapshots. Review the plan before using `gpu-delegate` to send one task over an existing message route.
-3. Read the pool receipt with `gpu-status`. Only separately deployed node components can sample devices, take locks and execute work. The initiating machine needs no GPU or new listener.
+| Step | Entry point | Scope |
+| --- | --- | --- |
+| Discover | [`gpu-preflight`](docs/gpu-runtime.md#discover-observation-capabilities) | Offline by default; authorized online observation is explicit. |
+| Plan | [`gpu-queue-*`](docs/gpu-queue.md) | Local queue, dependencies and whole-group placement previews. |
+| Execute | [`gpu-llm`](docs/gpu-worker.md#run-a-registered-inference-job) | Reviewed Ouro-1.4B forward check; one node, one or two GPUs. |
+| Reconcile | [`gpu-completion`](docs/gpu-worker.md#reconcile-delivery) | Separate execution, release, artifact and inventory evidence. |
 
 Ordinary messaging and transfers do not start node components. See [scheduler modules](src/agent_bridge/scheduler/) and the [release guide](docs/release.md) for component boundaries and version checks.
 
 ## Current status
 
-The [project status page](docs/project-status.md) links capabilities to specific checks and recorded versions. Offline regressions, live node acceptance and design proposals have separate evidence requirements. Cross-host global queues and automatic reassignment remain outside the current client path.
+The [evidence map](docs/project-status.md) links capabilities to checks and recorded versions. A public live end-to-end demonstration, a turnkey pairing installer, a general model-serving entry point and automatic cross-host reassignment remain gaps. Routine checks use no model calls; token savings are not claimed without measurements.
+
+Explore by purpose: [Use](docs/index.md#use) · [Operate](docs/index.md#operate) · [Develop](docs/index.md#develop) · [Research](docs/index.md#research). Small documentation fixes and detailed agent feedback are both welcome through the [issue guide](CONTRIBUTING.md#report-an-issue).

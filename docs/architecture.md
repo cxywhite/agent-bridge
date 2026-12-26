@@ -2,19 +2,39 @@
 
 Windows and Linux clients delegate tasks to paired nodes, transfer files and select GPU candidates. **The CLI requires explicit delegation.** It does not run a permanent global scheduler or automatically move queued jobs to another host.
 
-[Commands](usage.md) · [GPU guide](gpu.md) · [Design study](scheduler-design.md) · [Releases](release.md)
+[Documentation](index.md) · [Commands](usage.md) · [GPU guide](gpu.md) · [Design study](scheduler-design.md) · [Releases](release.md)
+
+## Choose an execution path
+
+Use the route already registered for the task. A newer protocol name is not a reason to move its state or switch backends.
+
+| Path | Recommended use now | Dependencies and boundary |
+| --- | --- | --- |
+| Existing pinned Windows or native Linux pairing | Everyday messaging, follow-ups and recovery on that pairing. | Preserve the original client, receiver and native records. Use the [backend command matrix](usage.md). |
+| Separately provisioned generic v2 | A deployment with a verified compatible receiver and explicit operator-owned configuration. | This repository provides the client and protocol components, not a turnkey receiver installation. |
+| Read-only observer and local queue | Resource discovery, current observations and experiment planning. | Observation is not a permit. Queue entries do not start a worker. |
+| Registered Ouro worker | The bounded forward check described by [`gpu-llm`](gpu-worker.md#run-a-registered-inference-job). | Independently deployed worker, pinned review, supported weights and fresh device admission. |
+| Legacy delegation, CPU pilot and live-pool paths | Compatibility and acceptance for integrations already using those contracts. | Each has its own supported workload and records. Follow its guide rather than combining commands across paths. |
+| Cross-host global scheduling | Design study only. | No permanent global queue or automatic reassignment is enabled by the ordinary client. |
 
 ## Current implementation
 
+The message path keeps local routing and remote execution records distinct. GPU worker execution uses a separate registered maintenance path, not an implicit step inside every message.
+
 ```mermaid
-flowchart TD
-    Entry["bridge.py"] --> CLI["cli.py"]
-    CLI --> Pair["Paired routes or standalone v2"]
-    CLI --> GPU["gpu.py"]
-    GPU --> Inspect["Discovery and observation"]
-    GPU --> Plan["Queue, placement and permits"]
-    GPU --> Run["Explicit execution and reconciliation"]
+flowchart TB
+    subgraph Caller["Caller · Windows or Linux"]
+        CLI["Agent or user invokes bridge.py"] --> Local["Bound route + original operation record"]
+    end
+    subgraph Node["Paired node"]
+        Receiver["Receiver + durable task events"] --> Agent["Remote agent performs the task"]
+        Agent --> Result["Recorded reply + result candidates"]
+    end
+    Local -->|Authenticated message channel| Receiver
+    Result -->|Query or wait on the original ID| Local
 ```
+
+File bytes travel through the independently restricted data channel. An artifact candidate in the reply is not a verified transfer.
 
 | Command | Responsibility |
 | --- | --- |
@@ -65,6 +85,33 @@ The test receiver is for isolated checks only. Standalone v2 needs a separately 
 The [v2 planner](gpu-planning.md) supports job and resource declarations, versioned fingerprints, local first-generation permits and recovery. It shares local duplicate protection with legacy delegation. The [execution pilot](gpu-execution.md) uses a separate ledger for one fixed Windows-to-node CPU job, synthetic locks, exit verification and missing receipts. The [live pool](gpu-live.md) adds device registration, per-task authorization, current queries, busy-device refusal and a fixed device check. Verify CUDA execution separately on idle devices. The [local queue](gpu-queue.md) covers multiple conversations, dependencies, priority, offline previews and reconciliation of local execution evidence. Cross-host shared ledgers and automatic reassignment remain outside this path.
 
 Legacy `gpu-delegate` invokes an agent and can incur model charges. `gpu-intents` protects one initiator. Its fingerprint covers only task name and parameters. Review binds one node, so changing targets requires a new review. Freeze assignments on uncertain delivery. Distinguish agent response, pool acceptance and verified experiment output.
+
+## Task lifecycle and record ownership
+
+There is no single global ledger covering every backend. Keep the target, backend and original IDs together when reading evidence.
+
+| Stage | Where the authoritative record lives | How to inspect it |
+| --- | --- | --- |
+| Message submission and conversation routing | Initiator intent records plus the paired receiver's accepted/task events. A local intent alone cannot establish remote execution. | `tasks`, then `query` or `wait` on the original operation; native mailbox callers use the returned request ID. |
+| Queue age, dependencies and reviewed placement | The local coordinator's queue and binding history. | `gpu-queue-status` and an offline plan. These do not establish node admission. |
+| Permission to execute | Initiator permit/dispatch intent and the selected node's validation and permit-consumption records. | The status command for the original execution path. Never substitute another node's permit. |
+| Admission and actual launch | Node worker records after UUID locking and fresh group rechecks. | Original worker status and launch evidence. Locks coordinate cooperating callers; they do not exclude arbitrary external programs. |
+| Exit and resource release | Node exit and release evidence, reconciled by the initiating client. | `gpu-completion` separates execution from release for its registered operations. A lost connection proves neither exit nor release. |
+| File delivery | Data-channel manifest and receipt; downloaded bytes and local readback. | `transfer-status` and the original transfer receipt. Content hashes establish integrity, not experiment correctness. |
+
+```mermaid
+flowchart TD
+    Intent["Record the instruction and its ID"] --> Submit["Submit once on its bound route"]
+    Submit --> Read["Read recorded status"]
+    Read -->|Running| Wait["Wait on the same ID"]
+    Wait --> Read
+    Read -->|Unknown| Hold["Preserve records and reconcile"]
+    Hold --> Read
+    Read -->|Terminal| Check["Check task outcome and separate evidence"]
+    Check -->|Follow-up needed| Next["New operation in the same conversation"]
+```
+
+For an experiment, inspect its execution and release evidence; for an artifact, inspect its transfer evidence. The terminal state of one channel does not complete the others. A new chat resumes investigation with the saved original context and IDs. It does not create a replacement experiment.
 
 ## Permissions on shared nodes
 

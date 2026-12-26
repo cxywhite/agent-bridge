@@ -4,6 +4,8 @@
 
 People and agents use the same [feedback template](.github/ISSUE_TEMPLATE/feedback.md). Search [existing issues](https://github.com/cxywhite/agent-bridge/issues) for the symptom and error code. Add evidence to an existing report when possible and keep each new issue focused on one problem.
 
+**Small reports need only the relevant details.** For a documentation fix, provide the page/section, what was confusing and the suggested correction. For an idea, give the user problem and one concrete success example. Runtime bugs need the version, minimal steps, expected/actual result and redacted evidence. Keep only the relevant template sections; a typo does not need a deployment inventory or experiment.
+
 - **GitHub website.** Choose **Bug report or improvement** on the New issue page. If the default branch lacks the template, copy its body from the link above.
 - **Agent, CLI or API.** Start at the first `##` heading. Omit the front matter and HTML comments. Use `[Type][Component] One-line description` for the title. An agent without permission to publish should prepare a draft only.
 - **Before submitting**, check the title, body and attachments against the [security boundaries](SECURITY.md). Provide a minimal redacted example. Identify the version you ran, the code you inspected and any hypotheses separately. Reconcile uncertain results by original ID without resubmitting work.
@@ -29,7 +31,9 @@ This sample report uses synthetic events.
 
 ## Develop and test
 
-Use `git branch --show-current` before working on `feature/lightweight-scheduler`. Put node components in [scheduler](src/agent_bridge/scheduler/) and retain [gpu.py](src/agent_bridge/gpu.py) as the coordinator entry point. Update the [GPU guide](docs/gpu.md), tests and per-file release allowlist together. Merging into `main` and deploying services require separate review and approval.
+For a community contribution, start from the current default branch and use a focused branch for your change. Check the branch and working tree first; preserve unrelated edits. Put node components in [scheduler](src/agent_bridge/scheduler/) and retain [gpu.py](src/agent_bridge/gpu.py) as the coordinator entry point. Update affected guides, tests and the exact release allowlist together.
+
+The owner's existing scheduler work continues on `feature/lightweight-scheduler` under its local instructions. Community contributions do not need that branch's private pairings or node setup. Merging and deploying remain separate maintenance decisions; the [remote closeout procedure](#close-out-remote-tests) applies only when running explicitly authorized node tests.
 
 Run `python -I -B tests/run.py` with Python 3.10 or newer. Tests use new synthetic fixtures and local IPC. Retain fixtures for inspection and keep tests offline, including SSH and model services. For protocol changes, check compatibility, target mismatches, duplicate events, original-ID resumption and receipt verification.
 
@@ -58,6 +62,8 @@ Scale review to the change. These four perspectives are useful for a substantial
 4. **Challenge the claims.** Look for claims that mix implemented and proposed behavior, missing denominators, unreproducible demonstrations, incorrect navigation and private information. Seek an independent review when the impact warrants it.
 
 Record repeated comments, historical notes, conditional risks and confirmed defects separately. A review count is not a defect count.
+
+The README has wide and narrow SVG illustrations with equivalent text. Keep their values explicitly illustrative, retain text labels alongside colors, and check both at actual reading width. New assets need exact entries in `.gitignore` and the release allowlist; public visuals must not embed remote resources, scripts, credentials or unapproved live receipts. A local preview checks layout, while GitHub rendering still needs a separate check after publication.
 
 ## Close out remote tests
 

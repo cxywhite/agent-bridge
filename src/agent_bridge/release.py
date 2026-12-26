@@ -37,7 +37,7 @@ def valid_files(names):
     for name in names:
         require(re.fullmatch(r"(?:\.github/workflows/offline\.yml|\.github/ISSUE_TEMPLATE/feedback\.md|\.github/pull_request_template\.md|\.gitignore|"
                              r"README\.md|SECURITY\.md|CONTRIBUTING\.md|bridge\.py|"
-                             r"pyproject\.toml|docs/[\w-]+\.md|examples/task\.json|"
+                             r"pyproject\.toml|docs/[\w-]+\.md|docs/assets/task-receipt(?:-mobile)?\.svg|examples/task\.json|"
                              r"tests/\w+\.py|src/agent_bridge/(?:\w+/)?\w+\.py)",
                              name, re.ASCII), "outside_release_scope")
         require(not any(re.fullmatch(r"CON|PRN|AUX|NUL|COM\d|LPT\d", s.split(".")[0], re.I)

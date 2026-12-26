@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="600" height="856" viewBox="0 0 600 856" role="img" aria-labelledby="title desc">
+  <title id="title">Lost connection. Same task.</title>
+  <desc id="desc">Illustrative workflow with synthetic values, not a live run or a product screenshot. Query the original operation ID. Keep agent-reported results separate from verified file transfers and resources that have not been checked.</desc>
+  <rect width="600" height="856" rx="22" fill="#0d1929"/>
+  <g font-family="Segoe UI, Arial, sans-serif">
+    <text x="30" y="65" fill="#f4f7fb" font-size="46" font-weight="700" letter-spacing="-1">Lost connection.</text>
+    <text x="30" y="121" fill="#66dec5" font-size="46" font-weight="700" letter-spacing="-1">Same task.</text>
+    <text x="30" y="172" fill="#d0dbe7" font-size="25">Recover state. Verify the evidence.</text>
+    <rect x="24" y="206" width="552" height="506" rx="16" fill="#f8fafc"/>
+    <text x="48" y="249" fill="#556679" font-size="21" font-weight="600">ILLUSTRATIVE RECEIPT</text>
+    <text x="48" y="294" fill="#12283b" font-size="32" font-weight="700">Experiment notes</text>
+    <text x="48" y="329" fill="#556679" font-size="23">Task op-1 · paired node-a</text>
+    <path d="M48 352h504" stroke="#dce4ec"/>
+    <text x="48" y="398" fill="#172c41" font-size="25" font-weight="600">Agent turn</text>
+    <rect x="370" y="371" width="182" height="38" rx="8" fill="#e3eaf4"/>
+    <text x="461" y="398" text-anchor="middle" fill="#365571" font-size="21" font-weight="700">COMPLETED</text>
+    <path d="M48 428h504" stroke="#dce4ec"/>
+    <text x="48" y="469" fill="#172c41" font-size="25" font-weight="600">Task result</text>
+    <text x="48" y="501" fill="#556679" font-size="22">Reported by the agent</text>
+    <rect x="370" y="448" width="182" height="38" rx="8" fill="#fff0d5"/>
+    <text x="461" y="475" text-anchor="middle" fill="#875609" font-size="21" font-weight="700">REPORTED</text>
+    <path d="M48 526h504" stroke="#dce4ec"/>
+    <text x="48" y="568" fill="#172c41" font-size="25" font-weight="600">report.md</text>
+    <text x="48" y="600" fill="#556679" font-size="22">Bytes + SHA-256 matched</text>
+    <rect x="370" y="547" width="182" height="38" rx="8" fill="#d8f4e9"/>
+    <text x="461" y="574" text-anchor="middle" fill="#16664f" font-size="21" font-weight="700">VERIFIED</text>
+    <path d="M48 625h504" stroke="#dce4ec"/>
+    <text x="48" y="671" fill="#556679" font-size="23">GPU availability</text>
+    <text x="552" y="671" text-anchor="end" fill="#556679" font-size="20" font-weight="700">NOT CHECKED</text>
+    <text x="30" y="763" fill="#91ead5" font-family="Consolas, monospace" font-size="25">query --operation-id op-1</text>
+    <text x="30" y="814" fill="#a9bbce" font-size="20">PERSONAL / LIGHTWEIGHT / TRACEABLE</text>
+  </g>
+</svg>

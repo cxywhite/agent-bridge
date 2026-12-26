@@ -13,25 +13,67 @@ from .protocol.message_v2 import contract, strict_json
 from .routing import resolve, verify_binding
 
 
+class CommandHelp(argparse.HelpFormatter):
+    """Group discovery text without changing command names or parsing."""
+
+    def _format_action(self, action):
+        if not isinstance(action, argparse._SubParsersAction):
+            return super()._format_action(action)
+        descriptions = {item.dest: item.help for item in action._choices_actions}
+        tasks = ("check", "capabilities", "tasks", "ask", "continue-task", "query", "wait", "status")
+        files = ("upload", "transfer-status", "resume-transfer", "publish-result",
+                 "link-artifact", "download", "plan-transfer", "gpu-receive")
+        resources = ("gpu-preflight", "gpu-inspect", "gpu-llm", "gpu-completion") + tuple(
+            name for name in action.choices if name.startswith("gpu-queue-"))
+        known = set(tasks + files + resources)
+        maintenance = tuple(name for name in action.choices if name not in known)
+        groups = (("Tasks and connection", tasks), ("Files and receipts", files),
+                  ("Resources and experiments", resources), ("Maintenance and compatibility", maintenance))
+        lines = []
+        for title, names in groups:
+            lines.append(" " * self._current_indent + title + "\n")
+            for name in names:
+                description = descriptions.get(name) or "See this command's --help"
+                prefix = " " * (self._current_indent + 2) + name.ljust(23)
+                wrapped = self._split_lines(description, max(24, self._width - len(prefix)))
+                lines.append(prefix + ("\n" + " " * len(prefix)).join(wrapped) + "\n")
+            lines.append("\n")
+        return "".join(lines)
+
+
 def parser():
-    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    p = argparse.ArgumentParser(
+        description="Delegate experiments, continue tasks and recover recorded results.\n"
+                    "Start with check, tasks, ask and wait. Use query after a disconnect.",
+        formatter_class=CommandHelp, allow_abbrev=False,
+        epilog="Command help: bridge.py --target LABEL COMMAND --help. "
+               "JSON output and command availability depend on the registered pairing. "
+               "Setup and examples: docs/getting-started.md")
     p.add_argument("--target", required=True, help="Exact target label from the pairing")
     p.add_argument("--ssh-mode", choices=("trial", "original"), default=argparse.SUPPRESS,
                    help="Maintenance only. Test reviewed routes or use the original single connection")
     p.add_argument("--state", type=Path, help="Provisioned runtime for the generic client")
-    modes = p.add_subparsers(dest="action", required=True)
+    modes = p.add_subparsers(dest="action", required=True, title="commands", metavar="COMMAND")
     modes.add_parser("check", help="Check local binding without opening a connection")
     env = modes.add_parser("env-preflight", help="Read the registered system Python and reviewed lock subset")
     env.add_argument("--batch", required=True)
     env.add_argument("--interpreter", choices=("system", "empty"), required=True)
     env.add_argument("--details", action="store_true")
     env.add_argument("--verify-reuse", action="store_true", help="Perform a second read and verify session reuse")
-    for name in ("status", "tasks", "capabilities", "reconnect", "stop"):
-        modes.add_parser(name)
+    for name, help_text in (
+        ("status", "Read connection and broker status"),
+        ("tasks", "Find operations by context, project and task"),
+        ("capabilities", "Inspect pairing capabilities; generic v2 may connect"),
+        ("reconnect", "Reconnect the existing broker without resubmitting tasks"),
+        ("stop", "Stop the local broker; does not cancel remote work"),
+    ):
+        modes.add_parser(name, help=help_text, description=help_text)
     for key in ("context", "project", "task"):
         modes.choices["tasks"].add_argument("--" + key, help="Exact local history filter")
     for name in ("ask", "continue-task"):
-        cmd = modes.add_parser(name)
+        help_text = ("Send a new instruction with a stable operation ID" if name == "ask" else
+                     "Follow up in the original conversation with a new operation ID")
+        cmd = modes.add_parser(name, help=help_text, description=help_text)
         if name == "ask":
             cmd.add_argument("--context", default=os.environ.get("CODEX_THREAD_ID"))
             cmd.add_argument("--project", required=True)
@@ -45,7 +87,12 @@ def parser():
         body.add_argument("--text")
         body.add_argument("--task-file", type=Path)
     for name in ("query", "wait", "dispatch"):
-        cmd = modes.add_parser(name)
+        help_text = {
+            "query": "Read the original operation's recorded state; do not resubmit",
+            "wait": "Wait on an existing operation; a timeout does not cancel it",
+            "dispatch": "Explicitly dispatch a recorded intent; reconcile uncertain results first",
+        }[name]
+        cmd = modes.add_parser(name, help=help_text, description=help_text)
         cmd.add_argument("--operation-id", required=True)
         if name == "wait":
             cmd.add_argument("--timeout", type=float, default=180)
@@ -54,7 +101,15 @@ def parser():
             cmd.add_argument("--after-seq", type=int, default=argparse.SUPPRESS)
     for name in ("upload", "transfer-status", "resume-transfer", "download",
                  "publish-result", "link-artifact"):
-        cmd = modes.add_parser(name)
+        help_text = {
+            "upload": "Send an approved file and retain its transfer ID",
+            "transfer-status": "Read the original transfer's state and receipt",
+            "resume-transfer": "Resume a checked upload under its original transfer ID",
+            "download": "Verify a result into a new approved directory",
+            "publish-result": "Publish an approved result to the restricted data channel",
+            "link-artifact": "Associate a transfer with an operation; does not dispatch work",
+        }[name]
+        cmd = modes.add_parser(name, help=help_text, description=help_text)
         cmd.add_argument("--transfer-id", required=name not in ("upload", "publish-result"))
         if name in ("upload", "transfer-status", "resume-transfer"):
             cmd.add_argument("--progress", action="store_true", help="Show v2 confirmed bytes and phase timings")
@@ -68,13 +123,13 @@ def parser():
             cmd.add_argument("--operation-id")
         if name == "link-artifact":
             cmd.add_argument("--operation-id", required=True)
-    plan = modes.add_parser("plan-transfer")
+    plan = modes.add_parser("plan-transfer", help="Plan a native Linux incremental transfer")
     plan.add_argument("--source", type=Path, required=True)
     plan.add_argument("--label", required=True)
     modes.choices["ask"].add_argument("--conversation")
     modes.choices["transfer-status"].add_argument("--remote", action="store_true")
     for name in ("peer-plan", "peer-send", "peer-query", "peer-wait"):
-        sub = modes.add_parser(name)
+        sub = modes.add_parser(name, help="Native reverse delegation: " + name.removeprefix("peer-"))
         sub.add_argument("--context", default=os.environ.get("CODEX_THREAD_ID"))
         if name == "peer-plan":
             sub.add_argument("--task-file", type=Path, required=True)

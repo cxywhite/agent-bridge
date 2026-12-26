@@ -47,6 +47,21 @@ class ReleaseTests(TestCase):
             build(self.folder, self.commit, self.files)
         self.assertEqual(verify(self.folder, self.commit, self.digest), self.report)
 
+    def test_reviewed_visuals_round_trip_without_opening_asset_scope(self):
+        root = Path(__file__).resolve().parents[1]
+        names = ("docs/assets/task-receipt.svg", "docs/assets/task-receipt-mobile.svg")
+        files = dict(self.files)
+        for name in names:
+            self.assertIn("!/" + name, (root / ".gitignore").read_text(encoding="utf-8").splitlines())
+            files[name] = (root / name).read_bytes()
+        folder = fixture() / "visuals"
+        report = build(folder, self.commit, files)
+        self.assertEqual(verify(folder, self.commit, report["manifest_sha256"]), report)
+        for name in ("docs/assets/private.svg", "docs/assets/task-receipt.html",
+                     "docs/assets/task-receipt.svg.bak", "docs/assets/task-receipt/secret.svg"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "outside_release_scope"):
+                valid_files([*self.files, name])
+
     def test_wrong_commit_or_digest(self):
         with self.assertRaisesRegex(ValueError, "wrong_release"):
             verify(self.folder, "b" * 40, self.digest)

@@ -7,6 +7,9 @@ title: "[Type][Component] "
 <!--
 Example title: [Improvement][Wait] Show whether a new event arrived before timeout
 Choose Bug, Improvement, Docs, or Question. Search existing issues first. Use one issue per topic.
+For a small Docs report: keep Context, Observations and Expected behavior; give the page and correction.
+For an idea: describe the user problem and one success example. Remove unused sections.
+For runtime bugs: include version, steps, expected/actual behavior and redacted evidence.
 Use placeholders such as demo, node-a and op-1. Omit credentials, addresses, private paths,
 real IDs, session content and full logs. Report sensitive security issues privately.
 -->
