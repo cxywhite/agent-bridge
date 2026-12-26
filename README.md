@@ -13,11 +13,11 @@ Delegate experiments to remote agents, continue across chats, and coordinate sha
 
 *Illustrative receipt, not a live run.* **A completed agent turn is not the same as verified work.**
 
-**[Try offline](#start-offline)** — `python -I -B tests/run.py` (synthetic fixtures).
+**[Run offline checks](#start-offline)** — `python -I -B tests/run.py` (synthetic fixtures, not an interactive demo).
 
-**[Use an existing pairing](#check-an-existing-pairing)** — `python -I -B bridge.py --target demo check`
+**[Validate an existing pairing](#check-an-existing-pairing)** — choose a registered target before running `check`.
 
-Run from the repository root with Python 3.10+. Replace `demo` with your registered target. Both commands are offline; `check` verifies local bindings, not remote task execution. See [verified scope](docs/project-status.md#recorded-verification) for measured results; the illustration is not a built-in dashboard.
+Run from the repository root with Python 3.10+. A fresh clone has no paired targets. Tests and `check` run offline; `check` verifies local bindings, not remote task execution. See [verified scope](docs/project-status.md#recorded-verification) for measured results; the illustration is not a built-in dashboard.
 
 ## One task, from request to checked result
 
@@ -53,13 +53,15 @@ GitHub Actions uses the same command on Ubuntu and Windows with Python 3.10 and 
 
 ## Check an existing pairing
 
-For an existing pairing, the maintainer supplies the private route configuration, target label and permitted task/file scope. From the repository root, replace `demo` with that label.
+First obtain the exact registered target label from your maintainer's local pairing instructions. The maintainer also supplies the private route configuration and permitted task/file scope. **Replace `YOUR_REGISTERED_TARGET` below before running the command.** It is a placeholder; the repository does not install a target named `demo`.
 
 ```sh
-python -I -B bridge.py --target demo check
+python -I -B bridge.py --target YOUR_REGISTERED_TARGET check
 ```
 
-`check` verifies local files and bindings. Missing configuration produces an error. A successful check says nothing about remote availability or permission to run a job.
+Success reports `network: false` and `binding: verified` (`local_files_verified` for native Linux routes). If you get `target_not_registered`, the selected label is absent from the local route table: use the registered label from the pairing instructions. No remote task was submitted. Without an existing pairing, start with the [deployment prerequisites](docs/getting-started.md#from-unpaired-machines).
+
+`check` verifies local files and bindings. A successful check says nothing about remote availability or permission to run a job.
 
 Next: [send a task and recover its result](docs/usage.md#walk-through-one-task). Existing pairings keep their original records and omit `--state`.
 

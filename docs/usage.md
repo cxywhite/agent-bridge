@@ -2,7 +2,7 @@
 
 [Getting started](getting-started.md) · [Documentation](index.md) · [Evidence](project-status.md)
 
-Start with `python -I -B bridge.py --target demo check`. Replace `demo` with a registered local pairing and append the action after the target. Help and `check` run offline. Other commands may connect or record receipts. Use them only for authorized work.
+First obtain a registered target label from your local pairing instructions. Replace `YOUR_REGISTERED_TARGET` in `python -I -B bridge.py --target YOUR_REGISTERED_TARGET check` with that label. The repository does not install a `demo` target; copying that illustrative label can produce `target_not_registered`. See [pairing setup and recovery](getting-started.md#use-an-existing-pairing). Help and `check` run offline. Other commands may connect or record receipts. Use them only for authorized work.
 
 Top-level help groups commands by task, files, resources and maintenance. For everyday messaging, begin with `check`, `tasks`, `ask`, `wait`, `query` and `continue-task`; inspect `capabilities` when the backend or supported format is unclear. Generic v2 capability discovery may connect. Command grouping changes only help presentation; existing arguments and JSON output remain unchanged.
 
@@ -19,12 +19,13 @@ Top-level help groups commands by task, files, resources and maintenance. For ev
 
 This PowerShell walkthrough is for an existing Windows compatibility or generic v2 pairing with structured messages and result publication enabled. Start in the repository root with Python 3.10+. The maintainer supplies a target label, authorized task/result scope and an approved local download parent. Check the command matrix above for other backends. A new checkout alone cannot provision these dependencies.
 
-The notes below are synthetic input, not a recorded live demonstration. Run each step separately and inspect its receipt before proceeding. Replace `demo` with the registered label. Existing pairings do not use `--state`.
+The notes below are synthetic input, not a recorded live demonstration. Run each step separately and inspect its receipt before proceeding. Enter the registered target when prompted; `demo` below is only a project name. Existing pairings do not use `--state`.
 
 **1. Check the pairing and existing task history.** Use a distinct, stable chat context. If a matching task already exists, query its operation before deciding whether a new instruction is needed.
 
 ```powershell
-$target = 'demo'
+$target = (Read-Host 'Registered target label from your local pairing instructions').Trim()
+if ([string]::IsNullOrWhiteSpace($target)) { throw 'A registered target label is required' }
 $context = $env:CODEX_THREAD_ID
 if ([string]::IsNullOrWhiteSpace($context)) { throw 'Set a stable chat context before proceeding' }
 python -I -B bridge.py --target $target check
@@ -120,8 +121,10 @@ Recovery establishes the state in the available records. Proving the execution c
 Windows compatibility and generic v2 clients support any combination of `tasks --context`, `--project` and `--task`. All supplied filters match exactly and are case-sensitive. Filtered results include matching follow-ups and contain only operation IDs and statuses. With no filters the original list is preserved. No match returns `[]`. A failed query exits nonzero. The native Linux directory has no such filters.
 
 ```powershell
+$target = (Read-Host 'Registered target label from your local pairing instructions').Trim()
+if ([string]::IsNullOrWhiteSpace($target)) { throw 'A registered target label is required' }
 if ([string]::IsNullOrWhiteSpace($env:CODEX_THREAD_ID)) { throw 'A distinct chat ID is required' }
-$json = python -I -B bridge.py --target demo tasks --context $env:CODEX_THREAD_ID --project demo --task report
+$json = python -I -B bridge.py --target $target tasks --context $env:CODEX_THREAD_ID --project demo --task report
 if ($LASTEXITCODE -ne 0) { throw 'Task history query failed' }
 $rows = ($json -join "`n") | ConvertFrom-Json -NoEnumerate
 $rows | Select-Object operation_id, status

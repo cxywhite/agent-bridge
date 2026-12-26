@@ -19,19 +19,23 @@ python -I -B tests/run.py
 
 Use `python3` on Linux if needed. The client has no third-party runtime dependencies. The suite uses synthetic inputs, a test receiver and local IPC; it retains its fixtures and makes no external connections. This demonstrates protocol and recovery checks, not a real remote agent conversation. See [recorded CI results](project-status.md#recorded-verification) for a versioned comparison.
 
-Help is grouped into tasks, files, resources and maintenance. Use `python -I -B bridge.py --target demo wait --help` to inspect a command without connecting or reading a real pairing.
+Help is grouped into tasks, files, resources and maintenance. Use `python -I -B bridge.py --target YOUR_REGISTERED_TARGET wait --help` to inspect a command without connecting or reading a real pairing; replace the placeholder only when using a real target.
 
 ## Use an existing pairing
 
 Your maintainer supplies the source entry point, a registered target label, supported backend, permitted task scope and any approved file locations. Keep that configuration private. Existing routes use the source entry point without `--state`.
 
-1. From the checkout root, run `python -I -B bridge.py --target demo check`, substituting the registered label. This validates local bindings only.
+**Choose the registered label first.** `demo` in documentation is illustrative, not a target installed by this repository. Replace `YOUR_REGISTERED_TARGET` below with the exact label from your local pairing instructions.
+
+1. From the checkout root, run `python -I -B bridge.py --target YOUR_REGISTERED_TARGET check`. Success reports `network: false` and `binding: verified` (`local_files_verified` for native Linux routes); this validates local bindings only.
 2. Choose a stable context, project and task. Query matching `tasks` before creating new work. A query error is not an empty history.
 3. Follow [the complete task walkthrough](usage.md#walk-through-one-task): send a bounded instruction, wait on its original ID, inspect the task result, then continue in the same conversation if needed.
 4. In another local chat, find the task using the saved original context and query its operation. Do not resubmit it to prove that it finished.
 5. If files are in scope, review the reported candidate path and verify the independent transfer receipt before accepting the local result.
 
 For the smallest real acceptance, a text-only task is enough. GPU access and file writes are not prerequisites. A `completed` agent turn proves a reply was recorded; the task state and artifacts determine whether the requested work succeeded.
+
+If `check` returns `target_not_registered`, the chosen label is not in the local route table. Use the registered label supplied by your maintainer; no task has been submitted. A fresh clone has no paired targets, so follow the deployment prerequisites below if no pairing exists. Do not create a fake `demo` route to make the example pass.
 
 ## From unpaired machines
 

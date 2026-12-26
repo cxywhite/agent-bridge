@@ -19,11 +19,11 @@ One observation supplies facts only. Candidate counts remain null. An authorized
 
 ## Onboard a node for observation only
 
-A maintainer may register an `inspection_only` endpoint for a paired target, binding container, private observation directory, source manifest, batch and digest. Deploy only inspection modules and dependencies. They run on demand without a daemon. Check locally first. Use `--observe` only with approval.
+A maintainer may register an `inspection_only` endpoint for a paired target, binding container, private observation directory, source manifest, batch and digest. Deploy only inspection modules and dependencies. They run on demand without a daemon. Replace `YOUR_REGISTERED_TARGET` with the exact label from your local pairing instructions. Check locally first. Use `--observe` only with approval.
 
 ```powershell
-python -I -B bridge.py --target demo gpu-preflight
-python -I -B bridge.py --target demo gpu-preflight --observe
+python -I -B bridge.py --target YOUR_REGISTERED_TARGET gpu-preflight
+python -I -B bridge.py --target YOUR_REGISTERED_TARGET gpu-preflight --observe
 ```
 
 When offline results show `reason=inspection_only_endpoint` and `query=gpu-inspect`, online queries use the registered read-only batch automatically. Explicit batch and digest must match registration. Never apply one node's digest across differently provisioned targets. Model inspection still requires explicit `gpu-inspect` arguments and verified read-only mounts.
