@@ -7,8 +7,8 @@
     <text x="116" y="62" fill="#526b7d" font-size="18" letter-spacing="1.5">WORK ACROSS MACHINES</text>
     <text x="48" y="170" fill="#17324d" font-size="60" font-weight="700" letter-spacing="-1.8">Lost connection.</text>
     <text x="48" y="244" fill="#0f766e" font-size="60" font-weight="700" letter-spacing="-1.8">Same task.</text>
-    <text x="48" y="305" fill="#425c70" font-size="24">Recover recorded state.</text>
-    <text x="48" y="341" fill="#425c70" font-size="24">Check the work and files separately.</text>
+    <text x="48" y="305" fill="#425c70" font-size="24">Coordinate experiments across machines.</text>
+    <text x="48" y="341" fill="#425c70" font-size="24">Recover state. Verify results.</text>
     <rect x="48" y="391" width="520" height="64" rx="12" fill="#e3f1ee" stroke="#c4ddd6"/>
     <text x="70" y="431" fill="#145c50" font-family="Consolas, monospace" font-size="23">query --operation-id op-1</text>
     <text x="48" y="526" fill="#526b7d" font-size="18">PERSONAL  /  LIGHTWEIGHT  /  TRACEABLE</text>
@@ -16,7 +16,7 @@
     <rect x="650" y="60" width="290" height="32" rx="6" fill="#e7edf4"/>
     <text x="663" y="82" fill="#4e6075" font-size="17" font-weight="600">ILLUSTRATIVE RECEIPT</text>
     <text x="650" y="137" fill="#12283b" font-size="32" font-weight="700">Experiment notes</text>
-    <text x="650" y="171" fill="#556679" font-size="21">Task op-1 · paired node-a</text>
+    <text x="650" y="171" fill="#556679" font-size="21">Operation op-1 · synthetic</text>
     <path d="M650 196h488" stroke="#dce4ec"/>
     <text x="650" y="239" fill="#172c41" font-size="23" font-weight="600">Agent turn</text>
     <rect x="977" y="212" width="160" height="36" rx="8" fill="#e3eaf4"/>

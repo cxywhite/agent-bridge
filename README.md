@@ -2,22 +2,22 @@
 
 **Personal experiment coordination across machines.**
 
-Delegate work to remote agents, continue the same task from another chat, and recover recorded results after a disconnect. Inspect shared GPU resources and plan experiments through the same Windows or Linux entry point.
+Delegate experiments to remote agents, continue across chats, and coordinate shared GPU resources. Recover recorded state and verify returned files from Windows or Linux.
 
-[Get started](docs/getting-started.md) · [Documentation](docs/index.md) · [Evidence](docs/project-status.md) · [Architecture](docs/architecture.md) · [Feedback](CONTRIBUTING.md#report-an-issue)
+**[Get started →](docs/getting-started.md)** · [Evidence](docs/project-status.md)
 
 <picture>
   <source media="(max-width: 600px)" srcset="docs/assets/task-receipt-mobile.svg">
   <img src="docs/assets/task-receipt.svg" alt="Illustrative receipt: query the original task after a disconnect; distinguish an agent-reported result, a verified file transfer and GPU resources that were not checked." width="1200">
 </picture>
 
-*Illustrative workflow with synthetic values, not a live run or a screenshot of a built-in dashboard. [What the project has verified →](docs/project-status.md#recorded-verification)*
+*Illustrative receipt, not a live run.* **A completed agent turn is not the same as verified work.**
 
-| Keep the task together | Make results inspectable | Use resources deliberately |
-| --- | --- | --- |
-| Follow up in the original conversation; recover by the original operation ID. | Read task outcomes and verify file receipts separately. | Check fresh capacity, preserve queue age and review an experiment before execution. |
+**[Try offline](#start-offline)** — `python -I -B tests/run.py` (synthetic fixtures).
 
-Python 3.10+ · No third-party client runtime dependencies · Deterministic routine checks · Agents for tasks and unfamiliar failures
+**[Use an existing pairing](#check-an-existing-pairing)** — `python -I -B bridge.py --target demo check`
+
+Run from the repository root with Python 3.10+. Replace `demo` with your registered target. Both commands are offline; `check` verifies local bindings, not remote task execution. See [verified scope](docs/project-status.md#recorded-verification) for measured results; the illustration is not a built-in dashboard.
 
 ## One task, from request to checked result
 
@@ -27,6 +27,8 @@ Python 3.10+ · No third-party client runtime dependencies · Deterministic rout
 4. **Verify:** retrieve the new report through the restricted file channel; check bytes and hashes independently of the agent's answer.
 
 The [complete walkthrough](docs/usage.md#walk-through-one-task) includes commands, expected states and failure handling. The [ID guide](docs/usage.md#which-id-to-keep) explains what stays the same and what changes for a follow-up.
+
+A **conversation** groups related instructions; an **operation** identifies one instruction; a **transfer** identifies a file delivery. The illustration's `op-1` is a placeholder. Real queries use the original operation UUID.
 
 ## Choose your starting point
 
