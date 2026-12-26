@@ -63,7 +63,7 @@ Scale review to the change. These four perspectives are useful for a substantial
 
 Record repeated comments, historical notes, conditional risks and confirmed defects separately. A review count is not a defect count.
 
-The README has wide and narrow SVG illustrations with equivalent text. Keep their values explicitly illustrative, retain text labels alongside colors, and check both at actual reading width. New assets need exact entries in `.gitignore` and the release allowlist; public visuals must not embed remote resources, scripts, credentials or unapproved live receipts. A local preview checks layout, while GitHub rendering still needs a separate check after publication.
+The README has wide and narrow SVG illustrations with equivalent text. Use a light base, white result cards, dark text and restrained teal/amber accents. Keep their values explicitly illustrative, retain text labels alongside colors, and check both at actual reading width. New assets need exact entries in `.gitignore` and the release allowlist; public visuals must not embed remote resources, scripts, credentials or unapproved live receipts. A local preview checks layout, while GitHub rendering still needs a separate check after publication.
 
 ## Close out remote tests
 

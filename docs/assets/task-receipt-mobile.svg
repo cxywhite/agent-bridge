@@ -1,12 +1,12 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="600" height="856" viewBox="0 0 600 856" role="img" aria-labelledby="title desc">
   <title id="title">Lost connection. Same task.</title>
   <desc id="desc">Illustrative workflow with synthetic values, not a live run or a product screenshot. Query the original operation ID. Keep agent-reported results separate from verified file transfers and resources that have not been checked.</desc>
-  <rect width="600" height="856" rx="22" fill="#0d1929"/>
+  <rect width="600" height="856" rx="22" fill="#eef5f8"/>
   <g font-family="Segoe UI, Arial, sans-serif">
-    <text x="30" y="65" fill="#f4f7fb" font-size="46" font-weight="700" letter-spacing="-1">Lost connection.</text>
-    <text x="30" y="121" fill="#66dec5" font-size="46" font-weight="700" letter-spacing="-1">Same task.</text>
-    <text x="30" y="172" fill="#d0dbe7" font-size="25">Recover state. Verify the evidence.</text>
-    <rect x="24" y="206" width="552" height="506" rx="16" fill="#f8fafc"/>
+    <text x="30" y="65" fill="#17324d" font-size="46" font-weight="700" letter-spacing="-1">Lost connection.</text>
+    <text x="30" y="121" fill="#0f766e" font-size="46" font-weight="700" letter-spacing="-1">Same task.</text>
+    <text x="30" y="172" fill="#425c70" font-size="25">Recover state. Verify the evidence.</text>
+    <rect x="24" y="206" width="552" height="506" rx="16" fill="#ffffff" stroke="#d5e3e8"/>
     <text x="48" y="249" fill="#556679" font-size="21" font-weight="600">ILLUSTRATIVE RECEIPT</text>
     <text x="48" y="294" fill="#12283b" font-size="32" font-weight="700">Experiment notes</text>
     <text x="48" y="329" fill="#556679" font-size="23">Task op-1 · paired node-a</text>
@@ -27,7 +27,7 @@
     <path d="M48 625h504" stroke="#dce4ec"/>
     <text x="48" y="671" fill="#556679" font-size="23">GPU availability</text>
     <text x="552" y="671" text-anchor="end" fill="#556679" font-size="20" font-weight="700">NOT CHECKED</text>
-    <text x="30" y="763" fill="#91ead5" font-family="Consolas, monospace" font-size="25">query --operation-id op-1</text>
-    <text x="30" y="814" fill="#a9bbce" font-size="20">PERSONAL / LIGHTWEIGHT / TRACEABLE</text>
+    <text x="30" y="763" fill="#145c50" font-family="Consolas, monospace" font-size="25">query --operation-id op-1</text>
+    <text x="30" y="814" fill="#526b7d" font-size="20">PERSONAL / LIGHTWEIGHT / TRACEABLE</text>
   </g>
 </svg>
