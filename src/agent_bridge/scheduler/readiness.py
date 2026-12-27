@@ -106,12 +106,14 @@ def _snapshot(entry, minimum, now):
     source = "configured_observer"
     if entry is None:
         return _empty(source, "unobservable", "missing_observation")
+    if isinstance(entry, str):
+        return _empty(source, "unknown", entry)
     snap, deadline = entry
     if snap.get("error") is not None:
         return _empty(source, "unobservable", "telemetry_unavailable")
-    until = gpu.expiry(snap, deadline, now)
-    if until <= now:
-        return _empty(source, "unknown", "stale_or_invalid_snapshot")
+    until, reason = gpu.timing(snap, deadline, now)
+    if reason:
+        return _empty(source, "unknown", reason)
     devices = snap["gpus"]
     need(type(devices) is list and len(devices) <= 32, "invalid_gpu_list")
     if not devices and snap["scope"] != "host":
@@ -121,14 +123,7 @@ def _snapshot(entry, minimum, now):
         need(type(card) is dict and type(card.get("uuid")) is str and gpu.GPU.fullmatch(card["uuid"])
              and card["uuid"].lower() not in seen, "invalid_gpu_identity")
         seen.add(card["uuid"].lower())
-        if (card.get("state") not in ("occupied", "idle_candidate", "memory_in_use")
-                or card.get("errors") != [] or type(card.get("processes")) is not list
-                or type(card.get("memory")) is not dict or type(card.get("utilization_pct")) is not int
-                or not 0 <= card["utilization_pct"] <= 100 or "mig_mode" not in card):
-            return _empty(source, "unobservable", "incomplete_telemetry")
-        total, used, free = (card["memory"].get(k) for k in ("total", "used", "free"))
-        if (not all(type(v) is int and v >= 0 for v in (total, used, free))
-                or not 0 < total <= 2**60 or used + free > total):
+        if not gpu.complete_card(card):
             return _empty(source, "unobservable", "incomplete_telemetry")
     result = _empty(source, "supported", "observed")
     result.update(inventory=len(devices), scope=snap["scope"], sampled_at=snap["observed_at"],
@@ -164,11 +159,20 @@ def _live(cfg, cid, target, count, minimum):
 def emit_sample(target, row, count):
     """One advisory event. Recheck freshness at output, independently of the final report."""
     deadline, until = row.get("deadline"), row["valid_until"]
-    fresh = (until is not None and time.time() < until and deadline is not None
-             and time.monotonic() < deadline)
+    remaining = None
+    if until is not None and deadline is not None:
+        remaining = min(until - time.time(), deadline - time.monotonic())
+    fresh = remaining is not None and remaining > 0
     expired = until is not None and not fresh
     candidates = row["candidates"] if fresh else None
+    stats = row.get("transport") or {}
+    transport = {}
+    for key in ("gate_ms", "handshake_ms", "request_ms", "attempts"):
+        value = stats.get(key)
+        transport[key] = value if type(value) is int and 0 <= value < 2**31 else None
     event = dict(schema="bridge-preflight-event/1", target=target, can_submit=False,
+                 source=row["source"], transport=transport,
+                 remaining_ms=None if remaining is None else max(0, int(remaining * 1000)),
                  state="unknown" if expired else row["state"], reason="expired" if expired else row["reason"],
                  sampled_at=row["sampled_at"], sampled_clock=row.get("sampled_clock"),
                  valid_until=until, valid_clock=row.get("valid_clock"), query_ms=row.get("query_ms"),

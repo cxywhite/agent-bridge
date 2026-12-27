@@ -49,6 +49,9 @@ def arguments(modes):
             cmd.add_argument("--revision", required=True, type=int)
         if verb == "bind":
             cmd.add_argument("--placement-sha256", required=True)
+        if verb == "plan":
+            cmd.add_argument("--explain", action="store_true",
+                             help="Show bounded per-target capacity constraints for waiting jobs")
         if verb in ("plan", "bind"):
             cmd.add_argument("--resources", type=Path, required=True)
             cmd.add_argument("--costs", type=Path)
@@ -167,7 +170,7 @@ class Queue:
                 until = body["valid_until"]
                 need(not item["deferred"] and item["bound_target"] is None
                      and type(until) in (float, int) and at < until <= at + 90
-                     and until <= job["authorization"]["expires_at"] - job["requires"]["runtime_seconds"]
+                     and until <= planning.start_deadline(job)
                      and re.fullmatch("[0-9a-f]{64}", body["placement_sha256"]), "invalid_queue_binding")
             else:
                 need(item["bound_target"] == target, "stale_queue_binding")
@@ -238,8 +241,7 @@ class Queue:
         need(self.find_ledgers() == self.ledgers and not self.conflict(item["job"]),
              "queue_ledger_reconcile")
         if action == "resume":
-            need(item["job"]["authorization"]["expires_at"] >
-                 now + item["job"]["requires"]["runtime_seconds"], "authorization_too_short")
+            need(planning.start_deadline(item["job"]) > now, "authorization_too_short")
         body = dict(operation_id=op, revision=expected)
         if action == "unbind":
             need(item["bound_target"] is not None, "queue_not_bound")
@@ -328,7 +330,7 @@ class Queue:
             return dict(reason="multiple_ledgers")
         return matches[0] if matches else None
 
-    def report(self, op=None, resources=None, documents=None, *, offers=None, costs=None):
+    def report(self, op=None, resources=None, documents=None, *, offers=None, costs=None, explain=False):
         if op is not None:
             need(uid(op) in self.jobs, "unknown_queue_operation")
         selected = [op] if op is not None else list(self.jobs)
@@ -357,7 +359,7 @@ class Queue:
                 row.update(state="reconcile", **conflicts[key])
             elif item["deferred"]:
                 row.update(state="deferred")
-            elif job["authorization"]["expires_at"] <= now + job["requires"]["runtime_seconds"]:
+            elif planning.start_deadline(job) <= now:
                 row.update(state="blocked", reason="authorization_too_short")
             elif item["after"]:
                 missing = [ref for ref in item["after"] if ref not in completed]
@@ -381,10 +383,9 @@ class Queue:
                 slots, states = placement.inventory(pools, offers, now)
             else:
                 slots, states = gpu.inventory(pools, gpu.records(documents), now)
-            for target, pool in pools.items():
-                if not 0 <= now - pool["observed_at"] < 90:
-                    states[target] = "resources_stale_or_unknown"
-            placement.allocate(rows, self.jobs, pools, profiles, slots, states, now, self.head, costs)
+            planning.check_resource_times(pools, states, now)
+            placement.allocate(rows, self.jobs, pools, profiles, slots, states, now, self.head, costs,
+                               explain=explain)
         need(self.count() == self.seq, "queue_changed_read_again")
         return dict(schema=REPORT, sequence=self.seq, head_sha256=self.head, targets=states,
                     jobs=rows, network=False, submitted=False, reservation=False,
@@ -397,7 +398,16 @@ def run(args, registry):
     action = args.action[len("gpu-queue-"):]
     if action == "offer":
         return placement.offer(args.target, args.node, gpu.load(args.snapshot, 2 * gpu.MIB), time.time())
-    queue = Queue(registry.parent / "gpu-queue", [args.target, *args.also_target])
+    try:
+        queue = Queue(registry.parent / "gpu-queue", [args.target, *args.also_target])
+    except Fault as exc:
+        if action == "status" and str(exc) == "private_queue_directory_required":
+            exc.stage = "local_input"
+            if args.operation_id is None:
+                exc.submission = "not_submitted"
+            else:
+                exc.operation_id = args.operation_id  # Historical outcome remains unknown.
+        raise
     if action == "add":
         data = gpu.load(args.queue, gpu.MIB)
         count = queue.add(data, args.priority, args.defer, int(time.time()), args.after, args.gpu_count)
@@ -419,4 +429,4 @@ def run(args, registry):
     if action == "bind":
         queue.bind(args.operation_id, args.target, args.placement_sha256, **inputs)
         return queue.report(args.operation_id)
-    return queue.report(**inputs)
+    return queue.report(**inputs, explain=args.explain)

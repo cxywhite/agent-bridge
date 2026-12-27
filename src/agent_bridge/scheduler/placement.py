@@ -8,6 +8,7 @@ from . import planning
 
 OFFER = "bridge-gpu-offer/1"
 COSTS = "bridge-gpu-costs/1"
+MAX_EXPLANATIONS = 256
 TIMES = {"queue_seconds", "data_seconds", "environment_seconds",
          "execution_seconds", "handoff_seconds"}
 
@@ -21,7 +22,7 @@ def offer(target, node, document, now):
     rows = gpu.records([document])
     need(set(rows) == {gpu.label(node)} and rows[node], "offer_observer_mismatch")
     slots, states = gpu.inventory({gpu.label(target): {"node": node}}, rows, now)
-    need(states[target] in ("candidate", "no_idle_candidate"), "stale_gpu_offer")
+    need(states[target] in ("candidate", "no_idle_candidate"), "gpu_offer_" + states[target])
     snap, deadline = rows[node]
     sizes = {device: size for size, _, device, _ in slots}
     devices = {card_key(d["uuid"]): sizes.get(d["uuid"].lower(), 0) for d in snap["gpus"]}
@@ -48,7 +49,7 @@ def inventory(pools, offers, now):
              and 0 < start < end <= start + 90 and type(devices) is dict and len(devices) <= 32,
              "invalid_gpu_offer")
         fresh = start <= now < end
-        states[target] = "no_idle_candidate" if fresh else "stale_or_unknown"
+        states[target] = "no_idle_candidate" if fresh else ("future_timestamp" if start > now else "expired")
         for key, size in devices.items():
             need(re.fullmatch("[0-9a-f]{64}", key) and type(size) is int and 0 <= size <= 2**40,
                  "invalid_offer_device")
@@ -81,13 +82,40 @@ def validate_costs(data, jobs):
                  "invalid_execution_estimate")
 
 
-def allocate(rows, jobs, pools, profiles, slots, states, now, head, costs):
+def constraints(state, pool, available, initial, cards, req, count):
+    """Only summarize a failed matching target. No device identity or process details."""
+    if state not in ("candidate", "no_idle_candidate"):
+        return dict(required=count, idle=None, eligible=None, constraints=[state])
+    reasons = []
+    threshold = req["min_free_mib"]
+    eligible = sum(s[0] >= threshold for s in cards)
+    if state == "no_idle_candidate":
+        reasons.append(state)
+    elif eligible < count:
+        if len(cards) < count:
+            reasons.append("gpu_count")
+        if eligible < len(cards):
+            reasons.append("min_free_mib")
+        if sum(s[0] >= threshold for s in initial) > eligible:
+            reasons.append("gpu_charged_earlier")
+    for key, left in zip(("cpu_cores", "memory_mib"), available):
+        if left < req[key]:
+            reasons.append(key)
+            if left < pool[key]:
+                reasons.append(key + "_charged_earlier")
+    return dict(required=count, idle=len(cards), eligible=eligible, constraints=reasons)
+
+
+def allocate(rows, jobs, pools, profiles, slots, states, now, head, costs, *, explain=False):
     """Greedy STRICT_PACK. Charge host budgets once, only after the full group fits."""
     validate_costs(costs, jobs)
     remaining = {t: [p["cpu_cores"], p["memory_mib"]] for t, p in pools.items()}
     cards = {t: [] for t in pools}
     for slot in slots:  # Both inventory readers sort smallest sufficient card first.
         cards[slot[1]].append(slot)
+    if explain:
+        initial = {t: tuple(group) for t, group in cards.items()}
+        budget = MAX_EXPLANATIONS
     for row in rows:
         if row["state"] != "waiting":
             continue
@@ -115,8 +143,7 @@ def allocate(rows, jobs, pools, profiles, slots, states, now, head, costs):
             group = [s for s in cards[target] if s[0] >= req["min_free_mib"]][:count]
             if len(group) < count:
                 continue
-            until = min(group[0][3], pools[target]["observed_at"] + 90,
-                        auth["expires_at"] - req["runtime_seconds"])
+            until = min(group[0][3], pools[target]["observed_at"] + 90, planning.start_deadline(job))
             eta = 0
             if estimates:
                 if target not in estimates:
@@ -126,7 +153,7 @@ def allocate(rows, jobs, pools, profiles, slots, states, now, head, costs):
                 estimate = estimates[target]
                 eta = sum(estimate.values())
                 preparation = eta - estimate["execution_seconds"]
-                until = min(until, auth["expires_at"] - req["runtime_seconds"] - preparation,
+                until = min(until, planning.start_deadline(job) - preparation,
                             costs["observed_at"] + 90)
                 if until <= now:
                     reason = "cost_exceeds_authorization"
@@ -134,6 +161,14 @@ def allocate(rows, jobs, pools, profiles, slots, states, now, head, costs):
             options[target] = (eta, sum(s[0] for s in group), target, until, group)
         if not options:
             row["reason"] = reason
+            if explain and reason == "no_matching_capacity":
+                if len(targets) <= budget:
+                    row["capacity"] = {
+                        t: constraints(states[t], pools[t], remaining[t], initial[t], cards[t], req, count)
+                        for t in targets}
+                    budget -= len(targets)
+                else:
+                    row["capacity_truncated"] = True
             continue
         best = min(options.values())
         preferred = options.get(job["preferred"])

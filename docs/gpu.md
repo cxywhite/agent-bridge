@@ -112,6 +112,10 @@ python -I -B bridge.py --target east gpu-plan --also-target west --queue queue.j
 
 Targets must match the queue exactly. Missing, expired, future or failed observations supply no capacity. Data is valid for at most 90 seconds and respects earlier snapshot and router deadlines. Recheck UUIDs, memory, utilization and processes independently of router candidate lists. Exclude active processes, query failures, enabled MIG, over 512 MiB used, unknown utilization and utilization above 5%. Containers may expose a subset of devices.
 
+The Linux observer reads NVML memory v2 in bytes. It requires `used + free + reserved == total` and records `memory.source=nvml_v2`. The 512 MiB threshold applies to the reported application usage. An unsupported query or inconsistent accounting leaves the device unknown. Older snapshots without a source or reservation retain their full reported usage. Never estimate a driver reservation or edit an old snapshot. Pool admission still verifies identity, takes locks and checks devices again.
+
+For rejected snapshots, check `future_timestamp` against the reader clock, `expired` against the snapshot and router deadlines, or `invalid` for missing or malformed fields. A router keeps the rejection reason alongside its stale status. A rejected sample supplies no slots even if read later through that router.
+
 Choose the smallest sufficient free VRAM in queue order. Keep unmatched tasks waiting while smaller jobs use spare cards. Count each device once per round. Cross-node duplicate UUIDs are errors. Return placement and capacity without process lists. Plans neither reserve devices nor guarantee exclusivity across rounds.
 
 | State | Next step |

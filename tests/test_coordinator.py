@@ -3,7 +3,7 @@ from unittest import TestCase
 from unittest.mock import patch
 from uuid import uuid4
 
-from agent_bridge import cli, gpu
+from agent_bridge import cli, diagnostics, gpu
 from agent_bridge.protocol.core import Fault, digest, encoded, new_json, read_json
 from agent_bridge.scheduler import coordinator as cq, dispatch, planning
 from support import fixture
@@ -268,8 +268,11 @@ class QueueTests(QueueFixture):
         pools = queue(self.a)["pools"]
         pools["east"]["observed_at"] = NOW-90
         report = self.plan(resources=dict(schema=cq.RESOURCES, pools=pools))
-        self.assertEqual(report["targets"]["east"], "resources_stale_or_unknown")
+        self.assertEqual(report["targets"]["east"], "resources_expired")
         self.assertEqual(report["jobs"][0]["state"], "waiting")
+        pools["east"]["observed_at"] = NOW+27
+        report = self.plan(resources=dict(schema=cq.RESOURCES, pools=pools))
+        self.assertEqual(report["targets"]["east"], "resources_future_timestamp")
 
     def test_private_input_not_copied_to_report_or_queue(self):
         self.add(self.a)
@@ -301,6 +304,28 @@ class QueueTests(QueueFixture):
             args = ["--target", "east", *extra, "gpu-queue-status"]
             with self.assertRaises(Fault):
                 cli.route(cli.parser().parse_args(args), reg, args)
+        self.assertFalse((reg.parent / "gpu-queue").exists())
+
+    def test_missing_queue_directory_does_not_reclassify_earlier_attempts(self):
+        reg = fixture() / "registry.json"
+        new_json(reg, {})
+        for flags in ([], ["--operation-id", self.op]):
+            args = ["--target", "east", "gpu-queue-status", *flags]
+            with self.assertRaisesRegex(Fault, "private_queue_directory_required") as caught:
+                cli.route(cli.parser().parse_args(args), reg, args)
+            row = diagnostics.describe(caught.exception, "gpu-queue-status")
+            self.assertEqual(row["stage"], "local_input")
+            if flags:
+                self.assertEqual(row["operation_id"], self.op)
+                self.assertEqual(row["submission_state"], "unknown")
+                self.assertEqual(row["next_action"], "reconcile_original_id")
+            else:
+                self.assertEqual(row["submission_state"], "not_submitted")
+                self.assertEqual(row["next_action"], "check_private_queue_directory")
+        for action in ("gpu-queue-add", "gpu-queue-bind"):
+            row = diagnostics.describe(Fault("queue_write_reconcile"), action)
+            self.assertEqual(row["submission_state"], "unknown")
+            self.assertEqual(row["next_action"], "reconcile_original_id")
         self.assertFalse((reg.parent / "gpu-queue").exists())
 
     def test_simultaneous_writers_only_one_commits(self):

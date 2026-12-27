@@ -69,7 +69,7 @@ class PlacementTests(QueueFixture):
         flags = self.flags(offer)
         self.assertEqual(self.call("plan", *flags)["jobs"][0]["valid_until"], NOW + 2)
         self.clock.return_value += 2
-        self.assertEqual(self.call("plan", *flags)["targets"]["east"], "stale_or_unknown")
+        self.assertEqual(self.call("plan", *flags)["targets"]["east"], "expired")
         for snap in (doc, dict(self.east, observed_at=NOW + 5), dict(self.east, stale=True)):
             with self.assertRaises(Fault):
                 placement.offer("east", "a", snap, NOW + 2)
@@ -109,6 +109,67 @@ class PlacementTests(QueueFixture):
         rows = self.plan(self.east, self.west)["jobs"]
         self.assertEqual([r.get("target") for r in rows], [None, "east", "west"])
         self.assertEqual(rows[0]["gpu_count"], 2)
+
+    def test_explain_preserves_backfill_and_review_digest(self):
+        self.group()
+        self.add(self.b, job(3))
+        self.west = sample("b", device(1024), device(1024))
+        self.resources["pools"]["west"].update(cpu_cores=1, memory_mib=127)
+        flags = self.flags()
+        plain = self.call("plan", *flags)["jobs"]
+        rows = self.call("plan", "--explain", *flags)["jobs"]
+        first, middle, last = rows
+        self.assertEqual(plain[1], middle)
+        self.assertEqual(first["reason"], "no_matching_capacity")
+        self.assertNotIn("capacity", plain[0])
+        self.assertEqual(first["capacity"]["east"], dict(required=2, idle=1, eligible=1,
+                                                         constraints=["gpu_count"]))
+        self.assertEqual(first["capacity"]["west"]["constraints"],
+                         ["min_free_mib", "cpu_cores", "memory_mib"])
+        self.assertIn("gpu_charged_earlier", last["capacity"]["east"]["constraints"])
+        self.assertNotIn(b"GPU-", encoded(rows))
+        self.assertNotIn(b"processes", encoded(rows))
+
+    def test_explain_unknown_is_not_zero_and_is_bounded(self):
+        self.add(self.a, self.b)
+        self.east = sample("a", dict(device(), processes=[dict(pid=77)]))
+        self.west = dict(self.west, observed_at=NOW+27)
+        with patch.object(placement, "MAX_EXPLANATIONS", 2):
+            first, second = self.call("plan", "--explain", *self.flags())["jobs"]
+        west, east = (first["capacity"][t] for t in ("west", "east"))
+        self.assertEqual(west["constraints"], ["future_timestamp"])
+        self.assertIsNone(west["eligible"])
+        self.assertEqual(east["eligible"], 0)
+        self.assertEqual(east["constraints"], ["no_idle_candidate"])
+        self.assertTrue(second["capacity_truncated"])
+        self.assertNotIn("capacity", second)
+
+    def test_observer_and_router_reject_bad_times_without_delaying_peers(self):
+        self.add(self.a)
+        for change, reason in ((dict(observed_at=NOW+27), "future_timestamp"),
+                               (dict(observed_at=NOW-91), "expired"),
+                               (dict(observed_at=None), "invalid")):
+            snap = dict(self.east, **change)
+            for doc in (snap, router.aggregate({"a": snap}, NOW)):
+                report = self.plan(doc, self.west)
+                self.assertEqual(report["targets"]["east"], reason)
+                self.assertEqual(report["jobs"][0]["target"], "west")
+                with self.assertRaisesRegex(Fault, "gpu_offer_" + reason):
+                    placement.offer("east", "a", doc, NOW)
+        future = placement.offer("east", "a", dict(self.east, observed_at=NOW+27), NOW+27)
+        other = placement.offer("west", "b", self.west, NOW)
+        report = self.call("plan", *self.flags(future, other))
+        self.assertEqual(report["targets"]["east"], "future_timestamp")
+        self.assertEqual(report["jobs"][0]["target"], "west")
+
+    def test_exclusive_authorization_boundary_matches_single_pass(self):
+        for i, left in enumerate((89, 90, 91)):
+            item = job(i)
+            item["authorization"]["expires_at"] = NOW + left
+            self.add(item)
+        rows = self.plan(self.east)["jobs"]
+        self.assertEqual([row["state"] for row in rows], ["blocked", "blocked", "candidate"])
+        self.assertEqual(rows[-1]["valid_until"], NOW+1)
 
     def test_group_best_fit_busy_filter_and_host_budget(self):
         self.group()

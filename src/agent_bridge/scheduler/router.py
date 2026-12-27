@@ -1,7 +1,7 @@
 """Build Router v1 rows from already-authorized Observer snapshots."""
 import time
 
-from ..gpu import expiry, label, records
+from ..gpu import label, records, timing
 from ..protocol.core import need
 
 
@@ -17,9 +17,9 @@ def aggregate(snapshots, now=None):
             continue
         need(type(snap) is dict and snap.get("schema") == "gpu-observer/1"
              and snap.get("node") == expected, "observer_identity_mismatch")
-        valid_until = expiry(snap, None, now)
-        if valid_until <= now:
-            rows.append(dict(node=expected, status="stale", received_at=now))
+        valid_until, reason = timing(snap, None, now)
+        if reason:
+            rows.append(dict(node=expected, status="stale", reason=reason, received_at=now))
             continue
         rows.append(dict(node=expected, status="ok", received_at=now,
                          valid_until=valid_until, snapshot=snap))

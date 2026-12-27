@@ -134,6 +134,20 @@ def conflict(ledger, job, identity):
     return None
 
 
+def start_deadline(job):
+    """Exclusive review cutoff. Even one instant of delay must fit before expiry."""
+    return job["authorization"]["expires_at"] - job["requires"]["runtime_seconds"]
+
+
+def check_resource_times(pools, states, now):
+    for target, pool in pools.items():
+        age = now - pool["observed_at"]
+        if age < 0:
+            states[target] = "resources_future_timestamp"
+        elif age >= 90:
+            states[target] = "resources_expired"
+
+
 def plan(data, targets, documents, now, ledger=None, *, live_inventory=None):
     profiles = validate(data, targets)
     pools = data["pools"]
@@ -143,9 +157,7 @@ def plan(data, targets, documents, now, ledger=None, *, live_inventory=None):
         need(not documents, "conflicting_gpu_sources")
         slots, states = live_inventory
     remaining = {t: [p["cpu_cores"], p["memory_mib"]] for t, p in pools.items()}
-    for target, pool in pools.items():
-        if not 0 <= now - pool["observed_at"] < 90:
-            states[target] = "resources_stale_or_unknown"
+    check_resource_times(pools, states, now)
 
     results = []
     for job in data["jobs"]:
@@ -163,6 +175,10 @@ def plan(data, targets, documents, now, ledger=None, *, live_inventory=None):
         auth, req = job["authorization"], job["requires"]
         if auth["expires_at"] <= now:
             row.update(state="waiting", reason="authorization_expired")
+            continue
+        latest = start_deadline(job)
+        if latest <= now:
+            row.update(state="waiting", reason="authorization_too_short")
             continue
         wanted = profile(job["task"], job["versions"])
         eligible = [t for t in auth["targets"] if wanted in profiles[t]]
@@ -183,7 +199,7 @@ def plan(data, targets, documents, now, ledger=None, *, live_inventory=None):
         pool = pools[target]
         remaining[target][0] -= req["cpu_cores"]
         remaining[target][1] -= req["memory_mib"]
-        until = min(deadline, pool["observed_at"] + 90, auth["expires_at"])
+        until = min(deadline, pool["observed_at"] + 90, latest)
         decision = dict(schema=PERMIT, operation_id=op, experiment_sha256=identity,
                         legacy_sha256=gpu.fingerprint(job), target=target, node=pool["node"],
                         generation=1, valid_until=until, task_sha256=digest(encoded(job)),

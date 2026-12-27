@@ -120,19 +120,54 @@ def records(documents):
                     need(type(deadline) in (int, float) and 0 < deadline < 1e12,
                          "invalid_router_deadline")
                 rows[node] = snap, deadline
+            elif (row.get("status") == "stale" and
+                  row.get("reason") in ("future_timestamp", "expired", "invalid")):
+                rows[node] = row["reason"]
             else:
                 rows[node] = None
     return rows
 
 
-def expiry(snap, deadline, now):
+def timing(snap, deadline, now):
+    """Return the unmodified observer deadline and a bounded rejection reason."""
     observed, age, ttl = (snap.get(k) for k in ("observed_at", "age_seconds", "fresh_for_seconds"))
-    if (snap.get("stale") is not False or snap.get("error") is not None
+    if (type(snap.get("stale")) is not bool or snap.get("error") is not None
             or snap.get("scope") not in ("host", "container")
             or not all(type(x) in (int, float) for x in (observed, age, ttl))
-            or not (0 < observed <= now and 0 <= age < 90 and 0 < ttl <= 90)):
-        return 0
-    return min(observed + 90, observed + age + ttl, deadline if deadline else now + 90)
+            or not (0 < observed < 1e12 and 0 <= age < 1e12 and 0 <= ttl <= 90)):
+        return 0, "invalid"
+    if observed > now:
+        return 0, "future_timestamp"
+    until = min(observed + 90, observed + age + ttl, deadline if deadline is not None else now + 90)
+    if snap["stale"] or age >= 90 or ttl == 0 or until <= now:
+        return 0, "expired"
+    return until, None
+
+
+def expiry(snap, deadline, now):
+    return timing(snap, deadline, now)[0]
+
+
+def valid_memory(mem):
+    if type(mem) is not dict:
+        return False
+    total, used, free = (mem.get(k) for k in ("total", "used", "free"))
+    if not (all(type(x) is int and x >= 0 for x in (total, used, free))
+            and 0 < total <= 2**60 and used + free <= total):
+        return False
+    if "source" not in mem and "reserved" not in mem:
+        return True  # Original observer/1. Keep the full reported used value.
+    reserved = mem.get("reserved")
+    return (mem.get("source") == "nvml_v2" and type(reserved) is int
+            and reserved >= 0 and used + free + reserved == total)
+
+
+def complete_card(card):
+    util = card.get("utilization_pct")
+    return (card.get("state") in ("occupied", "idle_candidate", "memory_in_use")
+            and card.get("errors") == [] and type(card.get("processes")) is list
+            and valid_memory(card.get("memory")) and type(util) is int and 0 <= util <= 100
+            and "mig_mode" in card)
 
 
 def free_mib(gpu):
@@ -140,13 +175,9 @@ def free_mib(gpu):
     if (gpu.get("state") != "idle_candidate" or gpu.get("errors") != []
             or gpu.get("processes") != [] or type(util) is not int or not 0 <= util <= 5
             or "mig_mode" not in gpu or not (mig is None or type(mig) is int and mig == 0)
-            or type(mem) is not dict):
+            or not valid_memory(mem) or mem["used"] > 512 * MIB):
         return 0
-    total, used, free = (mem.get(k) for k in ("total", "used", "free"))
-    if (not all(type(x) is int for x in (total, used, free))
-            or not (0 <= used <= 512 * MIB and 0 < free <= total - used <= 2**60)):
-        return 0
-    return free // MIB
+    return mem["free"] // MIB
 
 
 def inventory(pools, rows, now):
@@ -154,17 +185,17 @@ def inventory(pools, rows, now):
     slots, seen, states = [], set(), {}
     for target, pool in pools.items():
         row = rows.get(pool["node"])
-        if row is None:
-            states[target] = "unavailable"
+        if row is None or isinstance(row, str):
+            states[target] = row or "unavailable"
             continue
         snap, deadline = row
-        until = expiry(snap, deadline, now)
-        if until <= now:
-            states[target] = "stale_or_unknown"
+        until, reason = timing(snap, deadline, now)
+        if reason:
+            states[target] = reason
             continue
         devices = snap["gpus"]
         need(type(devices) is list and len(devices) <= 32, "invalid_gpu_list")
-        states[target] = "no_idle_candidate"
+        states[target] = "empty_container_view" if not devices and snap["scope"] == "container" else "no_idle_candidate"
         for gpu in devices:
             need(type(gpu) is dict and type(gpu.get("uuid")) is str
                  and GPU.fullmatch(gpu["uuid"]), "invalid_gpu_identity")
@@ -175,6 +206,8 @@ def inventory(pools, rows, now):
             if size:
                 slots.append((size, target, device, until))
                 states[target] = "candidate"
+            elif states[target] != "candidate" and not complete_card(gpu):
+                states[target] = "incomplete_telemetry"
     return sorted(slots), states
 
 

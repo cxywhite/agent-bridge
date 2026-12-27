@@ -78,6 +78,8 @@ def describe(exc, action):
         hint = {"local_binding": "check_binding", "local_input": "check_input",
                 "broker_ipc": "check_local_broker", "transport": "check_connection"}.get(
                     stage, "inspect_local_diagnostics")
+    if action == "gpu-queue-status" and code == "private_queue_directory_required":
+        hint = "check_private_queue_directory"
     if state != "not_submitted" or action in ("wait", "query") and code == "timeout":
         hint = "reconcile_original_id"
     row = dict(error=error, code=code, stage=stage, submission_state=state, next_action=hint)

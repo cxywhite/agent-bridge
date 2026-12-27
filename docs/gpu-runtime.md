@@ -20,6 +20,8 @@ Live discovery validates all bindings first, skips unconfigured or duplicate bin
 
 To see each result early, add `--as-ready` to an approved online check. The default single JSON receipt becomes JSON lines. Each `bridge-preflight-event/1` summary appears in completion order. The final `bridge-gpu-preflight/1` remains in request order. Check freshness at emission and again at completion. Inspection-only endpoints take a single `approved_inspection` observation and always leave candidate counts null.
 
+The event includes `source` and `remaining_ms` at emission, rounded down using the shorter remaining lifetime on the client wall and monotonic clocks. Zero can include a fraction of a millisecond. Discard expired counts and use the final receipt for batch freshness. The `transport` object contains measured `gate_ms`, `handshake_ms`, `request_ms` and `attempts` when available. Missing measurements are null. Query duration includes connection work and cannot determine the age of a sample. No event grants execution rights.
+
 ```powershell
 python -I -B bridge.py --target east gpu-preflight --also-target west --also-target north --also-target south --observe --as-ready
 ```

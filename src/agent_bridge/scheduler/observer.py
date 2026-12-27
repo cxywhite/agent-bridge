@@ -64,9 +64,28 @@ def process_identity(pid, scope, boot_id):
         return dict(identity='nvml-pid-only', start_ticks=None)
 
 
+class MemoryV2(C.Structure):
+    _fields_ = [('version', C.c_uint), ('total', C.c_ulonglong),
+                ('reserved', C.c_ulonglong), ('free', C.c_ulonglong), ('used', C.c_ulonglong)]
+
+
+def device_memory(lib, handle):
+    """Require a separate driver reservation. Never infer it from a legacy used count."""
+    query = getattr(lib, 'nvmlDeviceGetMemoryInfo_v2', None)
+    if query is None:
+        raise ValueError('nvml_v2_memory_unavailable')
+    memory = MemoryV2(version=C.sizeof(MemoryV2) | (2 << 24))
+    rc = query(handle, C.byref(memory))
+    if rc:
+        raise RuntimeError(f'nvmlDeviceGetMemoryInfo_v2:nvml_rc={rc}')
+    if not (0 < memory.total <= 2**60 and
+            memory.used + memory.free + memory.reserved == memory.total):
+        raise ValueError('nvml_v2_memory_inconsistent')
+    return dict(total=memory.total, used=memory.used, free=memory.free,
+                reserved=memory.reserved, source='nvml_v2')
+
+
 def probe(scope):
-    class Memory(C.Structure):
-        _fields_ = [('total', C.c_ulonglong), ('free', C.c_ulonglong), ('used', C.c_ulonglong)]
     class Util(C.Structure):
         _fields_ = [('gpu', C.c_uint), ('memory', C.c_uint)]
     class Process(C.Structure):
@@ -88,10 +107,9 @@ def probe(scope):
             uid = C.create_string_buffer(96); name = C.create_string_buffer(128)
             call('nvmlDeviceGetUUID', handle, uid, C.c_uint(len(uid)))
             call('nvmlDeviceGetName', handle, name, C.c_uint(len(name)))
-            memory = Memory(); util = Util(); errors = []; processes = {}
+            util = Util(); errors = []; processes = {}
             try:
-                call('nvmlDeviceGetMemoryInfo', handle, C.byref(memory))
-                mem = dict(total=int(memory.total), used=int(memory.used), free=int(memory.free))
+                mem = device_memory(lib, handle)
             except Exception as e:
                 mem = None; errors.append(str(e))
             try:
@@ -178,7 +196,8 @@ class State:
         gpus = []
         for original in self.sample.get('gpus', []):
             gpu = dict(original); memory = gpu['memory']
-            gpu['state'] = ('unknown' if stale or gpu['errors'] or memory is None else 'occupied' if gpu['processes'] else
+            gpu['state'] = ('unknown' if stale or gpu['errors'] or memory is None or gpu['utilization_pct'] is None
+                            else 'occupied' if gpu['processes'] else
                             'memory_in_use' if memory['used'] > 512*1024**2 else 'idle_candidate')
             gpus.append(gpu)
         result = dict(schema='gpu-observer/1', node=self.node, epoch=self.epoch, version=self.version, scope=self.scope,

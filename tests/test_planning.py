@@ -84,10 +84,25 @@ class PlanTests(TestCase):
             self.assertEqual([r["state"] for r in self.rows()], ["waiting", "planned", "waiting"])
 
     def test_expiry_takes_shortest_deadline(self):
-        self.job["authorization"]["expires_at"] = NOW+2
+        self.job["authorization"]["expires_at"] = NOW+92
         self.assertEqual(self.rows()[0]["valid_until"], NOW+2)
         self.data["pools"]["east"]["observed_at"] = NOW-89
         self.assertEqual(self.rows()[0]["valid_until"], NOW+1)
+
+    def test_short_authorization_never_spends_the_last_slot_or_host_budget(self):
+        self.data = queue(self.job, job(2))
+        self.data["pools"]["east"].update(cpu_cores=2, memory_mib=4096)
+        self.snaps = [sample("a", device())]
+        for left in (30, 89, 90):
+            self.job["authorization"]["expires_at"] = NOW + left
+            first, second = self.rows()
+            self.assertEqual(first["reason"], "authorization_too_short")
+            self.assertNotIn("decision", first)
+            self.assertEqual(second["target"], "east")
+        self.job["authorization"]["expires_at"] = NOW + 91
+        first, second = self.rows()
+        self.assertEqual(first["decision"]["valid_until"], NOW + 1)
+        self.assertEqual(second["state"], "waiting")
 
     def test_blocks_malformed_jobs_and_duplicate_identities(self):
         for change in (dict(command="x"), dict(preferred="third"), dict(params={"seed": True}),

@@ -226,7 +226,8 @@ class DiscoveryTests(TestCase):
 
     def test_stream_suppresses_expired_capacity(self):
         import io, json
-        row = dict(state="supported", reason="observed", sampled_at=NOW, valid_until=NOW+1,
+        row = dict(source="approved_maintenance_receipt", state="supported", reason="observed",
+                   sampled_at=NOW, valid_until=NOW+1,
                    deadline=2, candidates=2, inventory=3)
         stream = io.BytesIO()
         with patch.object(readiness.sys,"stdout") as out, patch.object(readiness.time,"time",return_value=NOW), \
@@ -235,8 +236,40 @@ class DiscoveryTests(TestCase):
             readiness.emit_sample("east", row, 2)
         event = json.loads(stream.getvalue())
         self.assertEqual(event["reason"],"expired")
+        self.assertEqual(event["remaining_ms"], 0)
+        self.assertIsNone(event["transport"]["attempts"])
         self.assertIsNone(event["group_available"])
         self.assertFalse(event["can_submit"])
+
+    def test_stream_remaining_lifetime_and_only_public_transport_counters(self):
+        import io, json
+        row = dict(source="approved_inspection", state="supported", reason="observed",
+                   sampled_at=NOW+27, valid_until=NOW+2, deadline=10.75, inventory=2, candidates=None,
+                   transport=dict(gate_ms=4, handshake_ms=700, attempts=2, request_ms=True, route="PRIVATE"))
+        stream = io.BytesIO()
+        with patch.object(readiness.sys, "stdout") as out, patch.object(readiness.time, "time",
+                side_effect=[NOW, NOW+1.75, NOW+2]), patch.object(readiness.time, "monotonic", return_value=10):
+            out.buffer = stream
+            for _ in range(3):
+                readiness.emit_sample("east", row, 2)
+            readiness.emit_sample("west", readiness._empty("local_binding", "unknown", "missing"), 2)
+        events = [json.loads(line) for line in stream.getvalue().splitlines()]
+        self.assertEqual([e["remaining_ms"] for e in events], [750, 250, 0, None])
+        self.assertEqual(events[0]["source"], "approved_inspection")
+        self.assertEqual(events[0]["transport"], dict(gate_ms=4, handshake_ms=700, attempts=2,
+                                                      request_ms=None))
+        self.assertNotIn(b"PRIVATE", stream.getvalue())
+        self.assertTrue(all(e["group_available"] is None and not e["can_submit"] for e in events))
+
+    def test_snapshot_failure_reasons_leave_capacity_unknown(self):
+        for i, (stamp, reason) in enumerate(((NOW+27, "future_timestamp"), (NOW-91, "expired"),
+                                             (None, "invalid"))):
+            path = self.root / f"time{i}.json"
+            new_json(path, dict(sample("nodeeast", device()), observed_at=stamp))
+            row = self.discover("--snapshot", str(path))["east"]
+            self.assertEqual(row["reason"], reason)
+            self.assertIsNone(row["inventory"])
+            self.assertIsNone(row["candidates"])
 
     def test_default_observation_reports_bounded_ssh_signals(self):
         for signal, expected in [('ssh_maxstartups','ssh_maxstartups'),('PRIVATE','connection_closed')]:

@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from agent_bridge import gpu
 from agent_bridge.protocol.core import Fault
-from agent_bridge.scheduler import broker, observer, pool, router
+from agent_bridge.scheduler import broker, observer, placement, pool, router
 from support import fixture
 
 
@@ -32,6 +32,45 @@ class ObserverTests(TestCase):
                          memory=dict(total=8 * pool.GIB, used=0, free=8 * pool.GIB),
                          utilization_pct=0, mig_mode=0)
         self.row = dict(ok=True, gpus=[self.card], observed_at=1000)
+
+    def test_v2_reservations_are_separate_through_offer_and_pool(self):
+        def query(handle, pointer):
+            memory = pointer._obj
+            self.assertEqual(memory.version, (2 << 24) | 40)
+            memory.total = 8 * pool.GIB
+            memory.used, memory.reserved = used * gpu.MIB, 604 * gpu.MIB
+            memory.free = memory.total - memory.used - memory.reserved
+            return 0
+        lib = Mock(nvmlDeviceGetMemoryInfo_v2=query)
+        for used in (1, 512, 513, 4096):
+            mem = self.card["memory"] = observer.device_memory(lib, None)
+            self.assertEqual(mem["source"], "nvml_v2")
+            self.state.update(self.row, time.monotonic(), 1000, 1)
+            snap = self.state.snapshot()
+            offer = placement.offer("east", "lab", snap, 1001)
+            card = dict(device(), used_bytes=mem["used"], reserved_bytes=mem["reserved"],
+                        free_bytes=mem["free"])
+            reason = pool.eligible(card, card, request(), sample(card), gpu.MIB)
+            self.assertEqual(reason, None if used <= 512 else "memory_in_use")
+            self.assertEqual(list(offer["devices"].values()), [8192-604-used if reason is None else 0])
+            self.assertEqual(snap["gpus"][0]["state"], reason or "idle_candidate")
+
+    def test_unverified_or_legacy_memory_cannot_infer_reserved_bytes(self):
+        with self.assertRaisesRegex(ValueError, "unavailable"):
+            observer.device_memory(object(), None)
+        for rc, error in [(3, RuntimeError), (0, ValueError)]:
+            lib = Mock()
+            lib.nvmlDeviceGetMemoryInfo_v2.return_value = rc
+            with self.assertRaises(error):
+                observer.device_memory(lib, None)
+        idle = dict(self.card, state="idle_candidate")
+        for mem in (None, dict(total=8*pool.GIB, used=604*gpu.MIB, free=7*pool.GIB),
+                    dict(total=8*pool.GIB, used=0, reserved=1, free=8*pool.GIB, source="nvml_v2"),
+                    dict(total=8*pool.GIB, used=0, reserved=None, free=8*pool.GIB, source="nvml_v2")):
+            self.assertEqual(gpu.free_mib(dict(idle, memory=mem)), 0)
+        self.card.update(memory=None, errors=["nvml_v2_memory_unavailable"])
+        self.state.update(self.row, time.monotonic(), 1000, 1)
+        self.assertEqual(self.state.snapshot()["gpus"][0]["state"], "unknown")
 
     def test_snapshot_to_bridge_to_pool(self):
         self.state.update(self.row, time.monotonic(), 1000, 1)

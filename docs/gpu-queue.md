@@ -6,6 +6,8 @@
 
 A maintainer must prepare a private empty `gpu-queue` directory beside the local registry. The source entry point uses `.local/gpu-queue`. Use an approved local filesystem without shared mounts, links or synchronization. Linux checks ownership and private mode. On Windows, verify ACLs in advance. Commands stop if the directory is missing. They never create or switch it. Keep only queue event files there and protect declarations containing raw task parameters.
 
+When `gpu-queue-status` without an operation ID reports `private_queue_directory_required`, check the local directory and its parent. The query reports `not_submitted`. With an original ID the historical outcome remains unknown. Verify the original ledger before taking any further action.
+
 Use the [v2 declaration](gpu-planning.md#prepare-a-declaration) for each batch. First registration pins the target set and observer names. Supply that same set with `--target` and repeated `--also-target` on each call. The queue retains jobs and bindings. Supply current resources and snapshots again when planning. Registration checks local inputs only. Verify remote availability and pairing authority separately.
 
 ## Register and query
@@ -56,6 +58,8 @@ python -I -B bridge.py --target east gpu-queue-resume --operation-id OP_UUID --r
 python -I -B bridge.py --target east gpu-queue-plan --resources resources.json --snapshot lab-one.json
 ```
 
+Add `--explain` to diagnose `no_matching_capacity`. Each matching authorized target in `capacity` reports the required card count, idle candidates left in the preview, how many meet the per-card threshold (`eligible`) and the failed constraints. For example, `required=2` and `eligible=1` leaves that one card available for the next job. Unknown counts are null. Check `gpu_count`, `min_free_mib`, `cpu_cores`, `memory_mib` and any `_charged_earlier` markers for capacity already counted in this pass. At most 256 target summaries are emitted per report. `capacity_truncated` marks omitted rows. Explanations leave ordering, placement digests and bindings unchanged.
+
 Repeat `--snapshot` across nodes or supply one router report. Read the inventory once per round. Check versions, authorized targets, time remaining, CPU, RAM and VRAM per card. Allocate each card at most once. Base priority ranges from 0 to 9 and defaults to 0. Every 600 seconds of eligible waiting adds one point up to 9. Deferred time does not count. Break ties by accumulated wait, then registration order. Smaller jobs may use spare capacity when a larger job cannot fit. This policy neither predicts release times nor guarantees start times for large jobs.
 
 | State | Meaning and action |
@@ -81,6 +85,8 @@ python -I -B bridge.py --target east gpu-queue-plan --also-target west --resourc
 ```
 
 Allow one offer of up to 8 KiB per target. Never mix `--offer` and `--snapshot` in one round. Missing, future and expired measurements supply no capacity. The earliest snapshot or router expiry applies, capped at 90 seconds. Verify target, node, digest and duplicate devices across nodes. Busy devices retain a digest with zero capacity to prevent double counting.
+
+For a rejected export, `gpu_offer_future_timestamp`, `gpu_offer_expired` and `gpu_offer_invalid` identify separate timing failures. A plan using an existing offer compares its start and expiry against the planning clock independently for each target.
 
 Offers omit processes and raw UUIDs but retain linkable device digests, node names and capacity. Use only trusted private files. Checksums detect changes without establishing provenance or current availability. This command transfers no files.
 
